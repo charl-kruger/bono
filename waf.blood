@@ -1,0 +1,161 @@
+namespace bono
+
+/// What the WAF does when a request scores at or above `block_score`.
+@derive(Copy, Eq, Show)
+pub enum WafMode {
+    /// Answer 403 with the rules that fired.
+    Block,
+    /// Let the request through; the handler can read `waf.score` and `waf.rules` from `c.get`.
+    Monitor,
+}
+
+/// Request filtering in the spirit of the OWASP Core Rule Set, kept small and readable.
+pub struct WafConfig {
+    pub mode: WafMode = WafMode.Block
+    /// Total score at which a request is refused.
+    pub block_score: u64 = 5
+    /// Longest request target allowed, in bytes.
+    pub max_target: u64 = 2048
+    /// Body bytes the WAF reads for signatures.
+    pub scan_body: u64 = 8192
+}
+
+/// One signature: an id, a category, a score and the lowercase text it looks for.
+pub struct Rule {
+    pub id: str
+    pub category: str
+    pub score: u64
+    pub needle: str
+}
+
+/// The built-in signatures. Each is matched against lowercased, twice percent-decoded text.
+pub fn rules() -> Vec<Rule> {
+    [
+        Rule { id: "traversal-1", category: "path-traversal", score: 5, needle: "../" },
+        Rule { id: "traversal-2", category: "path-traversal", score: 5, needle: "..\\" },
+        Rule { id: "traversal-3", category: "path-traversal", score: 5, needle: "/etc/passwd" },
+        Rule { id: "sqli-1", category: "sql-injection", score: 5, needle: "union select" },
+        Rule { id: "sqli-2", category: "sql-injection", score: 5, needle: "' or '1'='1" },
+        Rule { id: "sqli-3", category: "sql-injection", score: 3, needle: " or 1=1" },
+        Rule { id: "sqli-4", category: "sql-injection", score: 4, needle: "sleep(" },
+        Rule { id: "sqli-5", category: "sql-injection", score: 5, needle: "information_schema" },
+        Rule { id: "sqli-6", category: "sql-injection", score: 4, needle: "; drop table" },
+        Rule { id: "sqli-7", category: "sql-injection", score: 3, needle: "'--" },
+        Rule { id: "xss-1", category: "xss", score: 5, needle: "<script" },
+        Rule { id: "xss-2", category: "xss", score: 4, needle: "javascript:" },
+        Rule { id: "xss-3", category: "xss", score: 4, needle: "onerror=" },
+        Rule { id: "xss-4", category: "xss", score: 4, needle: "onload=" },
+        Rule { id: "xss-5", category: "xss", score: 3, needle: "<svg" },
+        Rule { id: "rce-1", category: "command-injection", score: 5, needle: "$(" },
+        Rule { id: "rce-2", category: "command-injection", score: 4, needle: ";cat " },
+        Rule { id: "rce-3", category: "command-injection", score: 4, needle: "|sh" },
+        Rule { id: "rce-4", category: "command-injection", score: 5, needle: "cmd.exe" },
+        Rule { id: "probe-1", category: "probe", score: 5, needle: "/.env" },
+        Rule { id: "probe-2", category: "probe", score: 5, needle: "/.git/" },
+        Rule { id: "probe-3", category: "probe", score: 4, needle: "/wp-login.php" },
+        Rule { id: "probe-4", category: "probe", score: 4, needle: "/xmlrpc.php" },
+        Rule { id: "probe-5", category: "probe", score: 4, needle: "/phpmyadmin" },
+        Rule { id: "probe-6", category: "probe", score: 5, needle: "/.aws/" },
+    ]
+}
+
+/// Scanner and attack-tool user agents.
+pub fn scanner_agents() -> Vec<str> {
+    ["sqlmap", "nikto", "nmap", "masscan", "zgrab", "nuclei", "wpscan", "acunetix", "gobuster", "dirbuster", "hydra"]
+}
+
+/// Lowercases and percent-decodes `raw` twice (to catch `%252e`), keeping bytes it can't decode.
+pub fn normalize(raw: [u8]) -> str {
+    let once: Vec<u8> = decode_bytes(raw)
+    let twice: Vec<u8> = decode_bytes(once.view_of())
+    let out: str = std.text.with_capacity(twice.len())
+    for b in twice {
+        let c: u8 = std.text.ascii_lower(b)
+        // Keep only ASCII so the text is valid UTF-8; non-ASCII bytes become '?'.
+        if c < 128 { std.text.push_ascii(mut out, std.text.Ascii.check(c) ?? 63) } else { out.push("?") }
+    }
+    out
+}
+
+priv fn hex_val(b: u8) -> u64 {
+    if b >= '0' && b <= '9' { (b - '0').to_u64() }
+    else if b >= 'a' && b <= 'f' { (b - 'a').to_u64() + 10 }
+    else if b >= 'A' && b <= 'F' { (b - 'A').to_u64() + 10 }
+    else { 99 }
+}
+
+/// Decodes `%XX` and `+`, leaving malformed escapes as they are.
+pub fn decode_bytes(raw: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(raw.len())
+    let i: u64 = 0
+    while i < raw.len() {
+        let b: u8 = raw[i]
+        if b == '%' && i + 2 < raw.len() {
+            let hi: u64 = hex_val(raw[i + 1])
+            let lo: u64 = hex_val(raw[i + 2])
+            if hi < 16 && lo < 16 {
+                out.push((hi * 16 + lo).to_u8())
+                i += 3
+                continue
+            }
+        }
+        out.push(if b == '+' { ' ' } else { b })
+        i += 1
+    }
+    out
+}
+
+/// The score and rule ids a piece of text sets off.
+pub fn score_text(text: str, mut score: u64, mut fired: Vec<str>) {
+    for r in rules() {
+        if text.contains(r.needle) {
+            score += r.score
+            fired.push(r.id.clone())
+        }
+    }
+}
+
+/// Scores a request. Returns the total and the rule ids that fired.
+pub fn waf_score(cfg: WafConfig, req: http.Request) -> (u64, Vec<str>) {
+    let score: u64 = 0
+    let fired: Vec<str> = []
+    let target_s: str = http.target(req.rx.view_of(), req.head)
+    let target: Vec<u8> = std.bytes.of_str(target_s)
+    if target.len() > cfg.max_target {
+        score += 5
+        fired.push("target-too-long")
+    }
+    score_text(normalize(target), mut score, mut fired)
+    let ua: str = std.text.ascii_lower_str(req.header("user-agent") ?? "")
+    if ua.len() == 0 {
+        score += 2
+        fired.push("no-user-agent")
+    } else {
+        for s in scanner_agents() {
+            if ua.contains(s) {
+                score += 5
+                fired.push("scanner-${s}")
+            }
+        }
+    }
+    let body: [u8] = req.body_bytes()
+    if body.len() > 0 {
+        let n: u64 = std.num.min(body.len(), cfg.scan_body)
+        score_text(normalize(body[0..n]), mut score, mut fired)
+    }
+    (score, fired)
+}
+
+/// Returns a 403 answer when the request should be blocked.
+pub fn waf_check(cfg: WafConfig, req: http.Request) -> Option<http.Response> {
+    let (score, fired) = waf_score(cfg, req)
+    if score < cfg.block_score || cfg.mode == WafMode.Monitor { return .None }
+    let list: str = ""
+    for id in fired {
+        if list.len() > 0 { list.push(",") }
+        list.push(q(id))
+    }
+    .Some(problem(403, "blocked", "The request matched the firewall's attack signatures.",
+        "If this is a real request, remove the flagged text and try again.", "[${list}]")
+        .with_header("X-Bono-Waf-Score", "${score}"))
+}

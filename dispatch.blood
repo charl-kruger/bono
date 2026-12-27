@@ -1,0 +1,166 @@
+namespace bono
+
+/// JSON-quotes `s`.
+pub fn q(s: str) -> str { std.json.encode<str>(s) }
+
+/// A problem+json answer: `code` is a stable machine name, `hint` says how to fix the call.
+pub fn problem(status: Status, code: str, detail: str, hint: str, errors_json: str) -> http.Response {
+    let b: str = "{\"type\":"
+    b.push(q("bono:${code}"))
+    b.push(",\"code\":")
+    b.push(q(code))
+    b.push(",\"status\":")
+    std.text.push_u64(mut b, status.to_u64())
+    b.push(",\"detail\":")
+    b.push(q(detail))
+    if hint.len() > 0 {
+        b.push(",\"hint\":")
+        b.push(q(hint))
+    }
+    if errors_json.len() > 0 {
+        b.push(",\"errors\":")
+        b.push(errors_json)
+    }
+    b.push(",\"docs\":\"/llms.txt\"}")
+    http.Response.text(status, b).with_content_type("application/problem+json")
+}
+
+/// Describes a rule in words, for error hints and docs.
+pub fn Kind.describe(k: Kind) -> str {
+    match k {
+        .Text { max_len } => "text, at most ${max_len} bytes",
+        .Int { min, max } => "a whole number from ${min} to ${max}",
+        .Slug { max_len } => "letters, digits, '-' or '_', at most ${max_len} bytes",
+    }
+}
+
+/// Checks one value against its rule. Returns `.None` when it passes, or the reason.
+pub fn Kind.check(k: Kind, v: str) -> Option<str> {
+    match k {
+        .Text { max_len } => if v.len() > max_len { .Some("too long") } else { .None },
+        .Int { min, max } => {
+            let n: u64 = try { std.num.parse_u64(v)? } catch {
+                std.Malformed { .. } => return .Some("not a whole number"),
+                std.Overflow { .. } => return .Some("too large"),
+            }
+            if n < min || n > max { .Some("out of range") } else { .None }
+        },
+        .Slug { max_len } => {
+            if v.len() == 0 { return .Some("empty") }
+            if v.len() > max_len { return .Some("too long") }
+            for i in 0..v.len() {
+                let b: u8 = v.byte(i)
+                if !(std.text.is_ascii_alnum(b) || b == '-' || b == '_') { return .Some("bad character") }
+            }
+            .None
+        },
+    }
+}
+
+pub fn Source.name(s: Source) -> str {
+    match s { .Path => "path", .Query => "query", .Header => "header" }
+}
+
+/// Validates the route's declared inputs. Returns a 400 answer listing every bad input.
+pub fn validate(c: Ctx, doc: Doc) -> Option<http.Response> {
+    if doc.inputs.len() == 0 { return .None }
+    let errs: str = ""
+    let hint: str = ""
+    for input in doc.inputs {
+        let got: Option<str> = match input.from {
+            .Path => .Some(c.param(input.name)),
+            .Query => c.query(input.name),
+            .Header => c.header_in(input.name),
+        }
+        let reason: Option<str> = match got {
+            .None => if input.required { .Some("missing") } else { .None },
+            .Some(v) => input.kind.check(v),
+        }
+        if reason is .Some(why) {
+            if errs.len() > 0 { errs.push(",") }
+            errs.push("{\"in\":")
+            errs.push(q(input.from.name()))
+            errs.push(",\"name\":")
+            errs.push(q(input.name))
+            errs.push(",\"problem\":")
+            errs.push(q(why))
+            errs.push(",\"expected\":")
+            errs.push(q(input.kind.describe()))
+            errs.push("}")
+            if hint.len() == 0 { hint = "Send ${input.from.name()} '${input.name}' as ${input.kind.describe()}." }
+        }
+    }
+    if errs.len() == 0 { return .None }
+    .Some(problem(400, "invalid-input", "Some inputs did not pass the route's rules.", hint, "[${errs}]"))
+}
+
+/// The empty request used while a request is lent to a context.
+pub fn blank_request() -> http.Request {
+    let head = http.RequestHead {
+        method: .Get,
+        target: std.bytes.Span { off: 0, len: 0 },
+        path_len: 0,
+        minor: 1,
+        headers: std.bytes.Span { off: 0, len: 0 },
+        header_count: 0,
+        content_length: 0,
+        chunked: false,
+        keep_alive: true,
+    }
+    http.Request.from_wire(http.WireRequest { head, body: std.bytes.Span { off: 0, len: 0 } }, std.bytes.Bytes.new())
+}
+
+/// Runs one matched or unmatched request through the app: WAF, middleware, validation, handler.
+pub fn App.run(app: App, router: http.Router, mut req: http.Request) -> http.Response {
+    let total: u64 = app.routes.len()
+    // Agent routes come after the app's own routes.
+    if req.match_status == 200 && req.route_id.to_u64() >= total {
+        return app.agent_route(router, req.route_id.to_u64() - total, req)
+    }
+    if req.match_status == 405 {
+        return problem(405, "wrong-method", "This path does not take that method.", "Use one of: ${req.allow}", "")
+            .with_header("Allow", req.allow)
+    }
+    if app.waf is .Some(cfg) {
+        if waf_check(cfg, req) is .Some(blocked) { return blocked }
+    }
+    if req.match_status != 200 {
+        return problem(404, "not-found", "No route matches this path.", "See /llms.txt or /openapi.json for the routes this app has.", "")
+    }
+    let route: view Route = app.routes[req.route_id.to_u64()]
+    let c = Ctx { req: std.mem.replace(mut req, blank_request()) }
+    let answer: Option<http.Response> = .None
+    let ran: u64 = 0
+    for m in app.middleware {
+        if covers(m.prefix, c.req.path()) {
+            if m.before is .Some(f) {
+                match f(mut c) {
+                    .Next => {},
+                    .Stop(r) => { answer = .Some(r.clone()); break },
+                }
+            }
+        }
+        ran += 1
+    }
+    if answer is .None {
+        if validate(c, route.doc) is .Some(bad) {
+            answer = .Some(bad)
+        } else {
+            c.validated = true
+            let run = route.run
+            answer = .Some(run(mut c).clone())
+        }
+    }
+    let res: http.Response = answer ?? http.Response.status(500)
+    // After-hooks run in reverse order, like the second half of Hono's onion.
+    let k: u64 = app.middleware.len()
+    while k > 0 {
+        k -= 1
+        let m: view Middleware = app.middleware[k]
+        if k < ran && covers(m.prefix, c.req.path()) {
+            if m.after is .Some(f) { f(c, mut res) }
+        }
+    }
+    req = std.mem.replace(mut c.req, blank_request())
+    res
+}

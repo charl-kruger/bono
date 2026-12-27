@@ -1,0 +1,62 @@
+/// Example app: the three endpoints of Hono's own HTTP benchmark, plus two routes that show
+/// validation, structured errors and the firewall.
+namespace bono
+
+fn hi(mut c: Ctx) -> http.Response { c.text(200, "Hi") }
+
+fn echo_json(mut c: Ctx) -> http.Response { c.json_raw(200, c.body_text()) }
+
+fn by_id(mut c: Ctx) -> http.Response {
+    c.header("x-powered-by", "benchmark")
+    c.text(200, "${c.param("id")} ${c.query("name") ?? ""}")
+}
+
+fn get_user(mut c: Ctx) -> http.Response {
+    c.json_raw(200, "{\"id\":${c.param("id")},\"name\":\"user ${c.param("id")}\"}")
+}
+
+/// Adds a response header to every answer, as a Hono `app.use('*', ...)` would.
+fn stamp(_c: Ctx, mut res: http.Response) {
+    res = std.mem.replace(mut res, http.Response.status(200)).with_header("x-served-by", "bono")
+}
+
+/// The example app, used by the server, the tests and the benchmarks.
+pub fn demo_app() -> App {
+    let app = App.new("bono demo")
+    app.about = "Hono's benchmark routes and a small user API, served by bono on Blood."
+    app.get("/", hi, Doc { summary: "Says Hi.", example: "\"Hi\"" })
+    app.post("/json", echo_json, Doc { summary: "Echoes a JSON body.", body_schema: "{\"type\":\"object\"}", safe: true })
+    app.get("/id/:id", by_id, Doc {
+        summary: "Returns the id and the name query.",
+        inputs: [Input { name: "id", kind: .Slug { max_len: 64 }, about: "Any short id." },
+                 Input { name: "name", from: .Query, required: false, about: "A name to echo." }],
+    })
+    app.get("/users/:id", get_user, Doc {
+        summary: "Looks up a user by number.",
+        inputs: [Input { name: "id", kind: .Int { min: 1, max: 1_000_000 }, about: "The user's number." }],
+        example: "{\"id\":7,\"name\":\"user 7\"}",
+    })
+    app.use_after("stamp", "/users/*", stamp)
+    app.use_waf(WafConfig {})
+    app
+}
+
+/// Serves the demo app on port 3000. `BONO_APP=plain` serves `plain_app` instead, and `PORT` picks the port.
+pub fn main() fails { std.sys.IoError, http.RouteConflict } {
+    provide { std.sys.Host } {
+        let plain: bool = std.sys.Env.var_non_empty("BONO_APP") == .Some("plain")
+        let port: u16 = ((std.sys.Env.var_non_empty("PORT") ?? "3000").parse_u64() ?? 3000).to_u16()
+        let app: App = if plain { plain_app() } else { demo_app() }
+        std.sys.Stdio.eprintln("bono on http://127.0.0.1:${port}")
+        provide { Serve(move app) } { http.serve(port)? }
+    }
+}
+
+/// Hono's three benchmark routes and nothing else: no firewall, no middleware.
+pub fn plain_app() -> App {
+    let app = App.new("bono plain")
+    app.get("/", hi, Doc { summary: "Says Hi." })
+    app.post("/json", echo_json, Doc { summary: "Echoes a JSON body.", body_schema: "{\"type\":\"object\"}", safe: true })
+    app.get("/id/:id", by_id, Doc { summary: "Returns the id and the name query." })
+    app
+}

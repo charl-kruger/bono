@@ -1,0 +1,24 @@
+/// Serving an bono app with pkg/http's native server.
+namespace bono
+
+/// Runs `app` as pkg/http's `App` service: `provide { bono.Serve(move app) } { http.serve(port)? }`.
+/// The server parses and routes each request; bono adds WAF, middleware, validation and the agent routes.
+pub layer Serve(move app: App): http.App {
+    let router: Option<http.Router> = compile_or_none(app)
+
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        app.register(mut b)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        match router {
+            .Some(r) => app.run(r, mut req),
+            .None => problem(500, "route-conflict", "Two routes overlap.", "Run blood test to see which.", ""),
+        }
+    }
+}
+
+/// The compiled router, or `None` when two routes conflict.
+pub fn compile_or_none(app: App) -> Option<http.Router> {
+    try { .Some(app.compile()?) } catch { _ => .None }
+}

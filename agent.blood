@@ -1,0 +1,391 @@
+/// The agent side of an app: OpenAPI, llms.txt, a route manifest and an MCP endpoint, all made
+/// from the same route table that serves requests.
+namespace bono
+
+/// Built-in routes every app answers after its own.
+pub fn agent_paths() -> Vec<(http.Method, str)> {
+    [(.Get, "/openapi.json"), (.Get, "/llms.txt"), (.Get, "/.well-known/bono.json"), (.Post, "/mcp")]
+}
+
+/// Adds the app's routes, then the agent routes, to `b`. Route ids are positions in `app.routes`.
+pub fn App.register(app: App, mut b: http.RouterBuilder) fails { http.RouteConflict } {
+    for i in 0..app.routes.len() {
+        b.add(app.routes[i].method, app.routes[i].pattern, i.to_u32())?
+    }
+    let n: u64 = app.routes.len()
+    let extra: Vec<(http.Method, str)> = agent_paths()
+    for j in 0..extra.len() {
+        b.add(extra[j].0, extra[j].1, (n + j).to_u32())?
+    }
+}
+
+/// Compiles the app's routes plus the agent routes into one router.
+pub fn App.compile(app: App) -> http.Router fails { http.RouteConflict } {
+    let b: http.RouterBuilder = http.RouterBuilder.new()
+    app.register(mut b)?
+    b.compile()?
+}
+
+/// Matches `req` against `router` and fills in its route id, parameters and pattern.
+pub fn route_into(router: http.Router, mut req: http.Request) {
+    let spans: [http.ParamSpan; 16] = [http.ParamSpan { off: 0, len: 0 }; 16]
+    let target_off: u64 = req.head.target.off.to_u64()
+    let status: u16 = 404
+    let id: u32 = http.NO_ROUTE
+    let count: u8 = 0
+    let allow: str = ""
+    {
+        let path: [u8] = http.path_bytes(req.rx.view_of(), req.head)
+        match router.match_bytes(req.head.method, path, mut spans) {
+            .Found { index, param_count } => {
+                status = 200
+                id = index.to_u32()
+                count = param_count
+            },
+            .WrongMethod { allow: a } => {
+                status = 405
+                allow = a.to_owned()
+            },
+            .NotFound => {},
+        }
+    }
+    req.route_id = id
+    req.match_status = status
+    req.param_count = count
+    req.allow = allow
+    std.text.clear(mut req.pattern)
+    if status == 200 {
+        if router.route_pattern(id) is .Some(p) { req.pattern.push(p) }
+    }
+    for i in 0..16 {
+        let sp: http.ParamSpan = spans[i]
+        req.params[i] = if i < count.to_u64() {
+            std.bytes.Span { off: (target_off + sp.off.to_u64()).to_u32(), len: sp.len }
+        } else {
+            std.bytes.Span { off: 0, len: 0 }
+        }
+    }
+}
+
+/// Parses raw HTTP/1.1 request bytes, routes and answers them. Used by tests, the MCP endpoint
+/// and the WebAssembly build.
+pub fn App.answer_bytes(app: App, router: http.Router, move rx: std.bytes.Bytes) -> http.Response {
+    let scan: u64 = 0
+    match http.next_request(rx.view_of(), mut scan, 1_048_576) {
+        .Whole { req: wire } => {
+            let req: http.Request = http.Request.from_wire(wire, move rx)
+            route_into(router, mut req)
+            app.run(router, mut req)
+        },
+        .More => problem(400, "incomplete", "The request ended early.", "", ""),
+        .Refused { status, at: _ } => problem(Status.check(status) ?? 400, "refused", "The request could not be parsed.", "", ""),
+    }
+}
+
+/// Builds raw request bytes, for tests and tool calls.
+pub fn raw_request(method: http.Method, target: str, headers: str, body: str) -> std.bytes.Bytes {
+    let rx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(target.len() + headers.len() + body.len() + 96)
+    rx.push_str(http.method_name(method))
+    rx.push_byte(' ')
+    rx.push_str(target)
+    rx.push_str(" HTTP/1.1\r\nHost: local\r\n")
+    rx.push_str(headers)
+    if body.len() > 0 {
+        rx.push_str("Content-Length: ")
+        rx.push_u64(body.len())
+        rx.push_str("\r\n")
+    }
+    rx.push_str("\r\n")
+    rx.push_str(body)
+    rx
+}
+
+/// A tool name made from the route: `GET /users/:id` is `get_users`.
+pub fn Route.tool_name(r: Route) -> str {
+    if r.doc.tool.len() > 0 { return r.doc.tool.clone() }
+    let out: str = std.text.ascii_lower_str(http.method_name(r.method))
+    for seg in r.path.split("/") {
+        if seg.len() > 0 && !seg.starts_with(":") && seg != "*" {
+            out.push("_")
+            for i in 0..seg.len() {
+                let b: u8 = seg.byte(i)
+                if std.text.is_ascii_alnum(b) { std.text.push_ascii(mut out, std.text.Ascii.check(std.text.ascii_lower(b)) ?? 95) } else { out.push("_") }
+            }
+        }
+    }
+    if out.len() <= 4 { out.push("_root") }
+    out
+}
+
+/// The JSON Schema of one input.
+pub fn Kind.schema(k: Kind) -> str {
+    match k {
+        .Text { max_len } => "{\"type\":\"string\",\"maxLength\":${max_len}}",
+        .Int { min, max } => "{\"type\":\"integer\",\"minimum\":${min},\"maximum\":${max}}",
+        .Slug { max_len } => "{\"type\":\"string\",\"maxLength\":${max_len},\"pattern\":\"^[A-Za-z0-9_-]+$\"}",
+    }
+}
+
+/// The OpenAPI 3.1 document for the app.
+pub fn App.openapi(app: App) -> str {
+    let b: str = "{\"openapi\":\"3.1.0\",\"info\":{\"title\":"
+    b.push(q(app.title))
+    b.push(",\"version\":")
+    b.push(q(app.version))
+    b.push(",\"description\":")
+    b.push(q(app.about))
+    b.push("},\"paths\":{")
+    let done: Vec<str> = []
+    for r in app.routes {
+        if done.contains(r.pattern) { continue }
+        if done.len() > 0 { b.push(",") }
+        done.push(r.pattern.clone())
+        b.push(q(r.pattern))
+        b.push(":{")
+        let first: bool = true
+        for s in app.routes {
+            if s.pattern != r.pattern { continue }
+            if !first { b.push(",") }
+            first = false
+            b.push(q(std.text.ascii_lower_str(http.method_name(s.method))))
+            b.push(":{\"operationId\":")
+            b.push(q(s.tool_name()))
+            b.push(",\"summary\":")
+            b.push(q(s.doc.summary))
+            b.push(",\"parameters\":[")
+            let pn: u64 = 0
+            for input in s.doc.inputs {
+                if pn > 0 { b.push(",") }
+                pn += 1
+                b.push("{\"name\":")
+                b.push(q(input.name))
+                b.push(",\"in\":")
+                b.push(q(input.from.name()))
+                b.push(",\"required\":")
+                b.push(if input.required || input.from == Source.Path { "true" } else { "false" })
+                b.push(",\"description\":")
+                b.push(q(input.about))
+                b.push(",\"schema\":")
+                b.push(input.kind.schema())
+                b.push("}")
+            }
+            b.push("]")
+            if s.doc.body_schema.len() > 0 {
+                b.push(",\"requestBody\":{\"required\":true,\"content\":{\"application/json\":{\"schema\":")
+                b.push(s.doc.body_schema)
+                b.push("}}}")
+            }
+            b.push(",\"responses\":{\"200\":{\"description\":\"OK\"")
+            if s.doc.example.len() > 0 {
+                b.push(",\"content\":{\"application/json\":{\"example\":")
+                b.push(s.doc.example)
+                b.push("}}")
+            }
+            b.push("},\"400\":{\"$$ref\":\"#/components/responses/Problem\"},\"403\":{\"$$ref\":\"#/components/responses/Problem\"}}")
+            b.push(",\"x-agent-safe\":")
+            b.push(if s.doc.safe { "true" } else { "false" })
+            b.push("}")
+        }
+        b.push("}")
+    }
+    b.push("},\"components\":{\"responses\":{\"Problem\":{\"description\":\"A structured error with code, detail, hint and errors[]\",")
+    b.push("\"content\":{\"application/problem+json\":{\"schema\":{\"type\":\"object\",\"properties\":{\"code\":{\"type\":\"string\"},\"status\":{\"type\":\"integer\"},\"detail\":{\"type\":\"string\"},\"hint\":{\"type\":\"string\"},\"errors\":{\"type\":\"array\"}}}}}}}}}")
+    b
+}
+
+/// The MCP input schema of a route: its inputs, plus `body` when it takes one.
+pub fn Route.input_schema(r: Route) -> str {
+    let b: str = "{\"type\":\"object\",\"properties\":{"
+    let req: str = ""
+    let n: u64 = 0
+    for input in r.doc.inputs {
+        if n > 0 { b.push(",") }
+        n += 1
+        b.push(q(input.name))
+        b.push(":")
+        let s: str = input.kind.schema()
+        // Splice the description into the schema object.
+        b.push(s[0..s.len() - 1])
+        b.push(",\"description\":")
+        b.push(q("${input.about} (${input.from.name()})"))
+        b.push("}")
+        if input.required || input.from == Source.Path {
+            if req.len() > 0 { req.push(",") }
+            req.push(q(input.name))
+        }
+    }
+    if r.doc.body_schema.len() > 0 {
+        if n > 0 { b.push(",") }
+        b.push("\"body\":")
+        b.push(r.doc.body_schema)
+        if req.len() > 0 { req.push(",") }
+        req.push("\"body\"")
+    }
+    b.push("},\"required\":[")
+    b.push(req)
+    b.push("],\"additionalProperties\":false}")
+    b
+}
+
+/// The MCP `tools/list` result.
+pub fn App.tools_json(app: App) -> str {
+    let b: str = "{\"tools\":["
+    let n: u64 = 0
+    for r in app.routes {
+        if n > 0 { b.push(",") }
+        n += 1
+        b.push("{\"name\":")
+        b.push(q(r.tool_name()))
+        b.push(",\"description\":")
+        b.push(q("${r.doc.summary} (${http.method_name(r.method)} ${r.path})"))
+        b.push(",\"inputSchema\":")
+        b.push(r.input_schema())
+        b.push(",\"annotations\":{\"readOnlyHint\":")
+        b.push(if r.doc.safe { "true" } else { "false" })
+        b.push(",\"destructiveHint\":")
+        b.push(if r.doc.safe { "false" } else { "true" })
+        b.push("}}")
+    }
+    b.push("]}")
+    b
+}
+
+/// A short page for language models, in the llms.txt style.
+pub fn App.llms_txt(app: App) -> str {
+    let b: str = "# ${app.title}\n\n> ${app.about}\n\n"
+    b.push("Machine-readable: GET /openapi.json (OpenAPI 3.1), POST /mcp (MCP tools over JSON-RPC), GET /.well-known/bono.json (route manifest).\n\n")
+    b.push("## Routes\n\n")
+    for r in app.routes {
+        b.push("- ${http.method_name(r.method)} ${r.path}: ${r.doc.summary}")
+        if !r.doc.safe { b.push(" Changes data; ask before calling.") }
+        b.push("\n")
+        for input in r.doc.inputs {
+            b.push("  - ${input.name} (${input.from.name()}${if input.required { "" } else { ", optional" }}): ${input.kind.describe()}. ${input.about}\n")
+        }
+        if r.doc.body_schema.len() > 0 { b.push("  - body (JSON): ${r.doc.body_schema}\n") }
+        if r.doc.example.len() > 0 { b.push("  - answers like: ${r.doc.example}\n") }
+    }
+    b.push("\n## Errors\n\nEvery error is application/problem+json with `code`, `status`, `detail`, a `hint` that says how to fix the call, and `errors[]` naming each bad input. Codes: invalid-input (400), blocked (403, the firewall), not-found (404), wrong-method (405).\n")
+    b
+}
+
+/// The route manifest.
+pub fn App.manifest(app: App) -> str {
+    let b: str = "{\"title\":${q(app.title)},\"version\":${q(app.version)},\"routes\":["
+    let n: u64 = 0
+    for r in app.routes {
+        if n > 0 { b.push(",") }
+        n += 1
+        b.push("{\"method\":${q(http.method_name(r.method))},\"path\":${q(r.path)},\"tool\":${q(r.tool_name())},\"safe\":${if r.doc.safe { "true" } else { "false" }},\"summary\":${q(r.doc.summary)},\"input\":${r.input_schema()}}")
+    }
+    b.push("],\"waf\":${if app.waf is .Some(_) { "true" } else { "false" }}}")
+    b
+}
+
+priv fn rpc_result(id: str, result: str) -> http.Response {
+    http.Response.text(200, "{\"jsonrpc\":\"2.0\",\"id\":${id},\"result\":${result}}").with_content_type("application/json")
+}
+
+priv fn rpc_error(id: str, code: str, message: str) -> http.Response {
+    http.Response.text(200, "{\"jsonrpc\":\"2.0\",\"id\":${id},\"error\":{\"code\":${code},\"message\":${q(message)}}}").with_content_type("application/json")
+}
+
+/// Text of a JSON scalar argument, for putting in a path or query.
+priv fn arg_text(c: std.json.Cursor) -> Option<str> {
+    let k: std.json.Kind = (try { c.kind()? } catch { std.json.Bad { .. } => return .None })
+    if k is .Str { return .Some(try { c.as_str()? } catch { std.json.Bad { .. } => return .None }) }
+    let raw: [u8] = try { c.raw()? } catch { std.json.Bad { .. } => return .None }
+    try { .Some(http.text(raw, 0, raw.len())?) } catch { std.Malformed { .. } => .None }
+}
+
+/// Whether a value is safe to put in a path segment or query value as-is.
+priv fn plain(v: str) -> bool {
+    for i in 0..v.len() {
+        let b: u8 = v.byte(i)
+        if !(std.text.is_ascii_alnum(b) || b == '-' || b == '_' || b == '.' || b == '~') { return false }
+    }
+    true
+}
+
+/// Runs an MCP tool by calling its route inside the app, through the same WAF and validation.
+pub fn App.call_tool(app: App, router: http.Router, name: str, args: std.json.Cursor) -> str {
+    for r in app.routes {
+        if r.tool_name() != name { continue }
+        let target: str = ""
+        for seg in r.path.split("/") {
+            if seg.len() == 0 { continue }
+            target.push("/")
+            let key: str = if seg.starts_with(":") { seg[1..seg.len()] } else if seg == "*" { "rest" } else { "" }
+            if key.len() == 0 { target.push(seg); continue }
+            let v: str = (try { args.opt_field(key)? } catch { std.json.Bad { .. } => .None })
+                .and_then({ move c => arg_text(c) }) ?? ""
+            if !plain(v) { return tool_error("Argument '${key}' must use only letters, digits and - _ . ~") }
+            target.push(v)
+        }
+        if target.len() == 0 { target.push("/") }
+        let sep: str = "?"
+        for input in r.doc.inputs {
+            if input.from != Source.Query { continue }
+            let got: Option<str> = (try { args.opt_field(input.name)? } catch { std.json.Bad { .. } => .None })
+                .and_then({ move c => arg_text(c) })
+            if got is .Some(v) {
+                if !plain(v) { return tool_error("Argument '${input.name}' must use only letters, digits and - _ . ~") }
+                target.push("${sep}${input.name}=${v}")
+                sep = "&"
+            }
+        }
+        let body: str = ""
+        if r.doc.body_schema.len() > 0 {
+            if (try { args.opt_field("body")? } catch { std.json.Bad { .. } => .None }) is .Some(bc) {
+                let raw: [u8] = try { bc.raw()? } catch { std.json.Bad { .. } => return tool_error("body is not JSON") }
+                body = try { http.text(raw, 0, raw.len())? } catch { std.Malformed { .. } => "" }
+            }
+        }
+        let headers: str = "User-Agent: bono-mcp\r\n"
+        if body.len() > 0 { headers.push("Content-Type: application/json\r\n") }
+        let res: http.Response = app.answer_bytes(router, raw_request(r.method, target, headers, body))
+        let text: str = try { http.text(res.body.as_bytes(), 0, res.body.len())? } catch { std.Malformed { .. } => "" }
+        let is_err: bool = res.status >= 400
+        return "{\"content\":[{\"type\":\"text\",\"text\":${q(text)}}],\"isError\":${if is_err { "true" } else { "false" }}}"
+    }
+    tool_error("No tool named '${name}'. Call tools/list to see the tools.")
+}
+
+priv fn tool_error(msg: str) -> str {
+    "{\"content\":[{\"type\":\"text\",\"text\":${q(msg)}}],\"isError\":true}"
+}
+
+/// Answers one MCP JSON-RPC message (streamable HTTP, JSON replies only).
+pub fn App.mcp(app: App, router: http.Router, body: [u8]) -> http.Response {
+    let root: std.json.Cursor = std.json.Cursor.new(body)
+    let id: str = try {
+        match root.opt_field("id")? {
+            .Some(c) => { let raw = c.raw()?; http.text(raw, 0, raw.len()) ?? "null" },
+            .None => "",
+        }
+    } catch { std.json.Bad { .. } => return rpc_error("null", "-32700", "Parse error") }
+    let method: str = try { root.str_or("method", "")? } catch { std.json.Bad { .. } => "" }
+    if id.len() == 0 { return http.Response.status(202) }
+    match method {
+        "initialize" => rpc_result(id, "{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":${q(app.title)},\"version\":${q(app.version)}},\"instructions\":${q("Each tool is one HTTP route. Errors come back as problem JSON with a hint. Tools with destructiveHint change data.")}}"),
+        "ping" => rpc_result(id, "{}"),
+        "tools/list" => rpc_result(id, app.tools_json()),
+        "tools/call" => {
+            let params: std.json.Cursor = try { root.field("params")? } catch { std.json.Bad { .. } => return rpc_error(id, "-32602", "params is missing") }
+            let name: str = try { params.str_or("name", "")? } catch { std.json.Bad { .. } => "" }
+            let args: std.json.Cursor = try { params.opt_field("arguments")? ?? std.json.Cursor.new(b"{}") } catch { std.json.Bad { .. } => std.json.Cursor.new(b"{}") }
+            rpc_result(id, app.call_tool(router, name, args))
+        },
+        _ => rpc_error(id, "-32601", "Method not found: ${method}"),
+    }
+}
+
+/// Answers the built-in agent route number `idx`.
+pub fn App.agent_route(app: App, router: http.Router, idx: u64, req: http.Request) -> http.Response {
+    match idx {
+        0 => http.Response.text(200, app.openapi()).with_content_type("application/json"),
+        1 => http.Response.text(200, app.llms_txt()).with_content_type("text/plain; charset=utf-8"),
+        2 => http.Response.text(200, app.manifest()).with_content_type("application/json"),
+        _ => app.mcp(router, req.body_bytes()),
+    }
+}

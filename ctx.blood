@@ -1,0 +1,132 @@
+namespace bono
+
+/// The request context a handler sees, shaped like Hono's `c`.
+pub struct Ctx {
+    pub req: http.Request
+    /// Extra response header lines (`Name: value\r\n`), added by `c.header(..)`.
+    pub out_headers: str = ""
+    /// Values middleware passes to handlers, like Hono's `c.set` / `c.get`.
+    pub vars: Map<str, str> = Map.new()
+    /// The route's declared inputs were checked before the handler ran.
+    pub validated: bool = false
+}
+
+/// The route parameter `name` (`/users/:id` gives `c.param("id")`), or empty if missing.
+pub fn Ctx.param(c: Ctx, name: str) -> str {
+    let pat: str = c.req.pattern.clone()
+    let slot: u64 = 0
+    let i: u64 = 0
+    while i < pat.len() {
+        let b: u8 = pat.byte(i)
+        if b == '{' || b == '*' {
+            let start: u64 = i + 1
+            let end: u64 = start
+            while end < pat.len() && pat.byte(end) != '}' && pat.byte(end) != '/' { end += 1 }
+            if pat[start..end] == name { return c.req.param(slot) ?? "" }
+            slot += 1
+            i = end
+        }
+        i += 1
+    }
+    ""
+}
+
+/// The first query value for `key`, percent-decoded.
+pub fn Ctx.query(c: Ctx, key: str) -> Option<str> {
+    query_value(c.req.query(), key)
+}
+
+/// Finds `key` in a raw query string and decodes its value.
+pub fn query_value(raw: [u8], key: str) -> Option<str> {
+    let n: u64 = raw.len()
+    let at: u64 = 0
+    while at < n {
+        let amp: u64 = at
+        while amp < n && raw[amp] != '&' { amp += 1 }
+        let eq: u64 = at
+        while eq < amp && raw[eq] != '=' { eq += 1 }
+        if eq - at == key.len() {
+            let same: bool = true
+            for j in 0..key.len() {
+                if raw[at + j] != key.byte(j) { same = false }
+            }
+            if same {
+                let val: str = ""
+                if eq < amp {
+                    let piece: str = (try { http.text(raw, eq + 1, amp)? } catch { std.Malformed { .. } => return .None })
+                    let plus: str = piece.replace("+", " ")
+                    let ok: bool = try { std.url.decode_component(plus, mut val)?; true } catch { std.Malformed { .. } => false }
+                    if !ok { return .None }
+                }
+                return .Some(val)
+            }
+        }
+        at = amp + 1
+    }
+    .None
+}
+
+/// A request header (case-insensitive name).
+pub fn Ctx.header_in(c: Ctx, name: str) -> Option<str> { c.req.header(name) }
+
+/// The request path as text.
+pub fn Ctx.path(c: Ctx) -> str {
+    try { http.text(c.req.path(), 0, c.req.path().len())? } catch { std.Malformed { .. } => "" }
+}
+
+/// Adds a response header, like Hono's `c.header(name, value)`.
+pub fn Ctx.header(mut c: Ctx, name: str, value: str) {
+    for i in 0..value.len() {
+        let b: u8 = value.byte(i)
+        if b == '\r' || b == '\n' { return }
+    }
+    c.out_headers.push(name)
+    c.out_headers.push(": ")
+    c.out_headers.push(value)
+    c.out_headers.push("\r\n")
+}
+
+pub fn Ctx.set(mut c: Ctx, key: str, value: str) { c.vars.insert(key.clone(), value.clone()) }
+
+pub fn Ctx.get(c: Ctx, key: str) -> Option<str> { c.vars.lookup(key) }
+
+/// Reads the body as JSON. A body that doesn't decode fails with a ready 422 answer.
+pub fn Ctx.json_body<T: std.Json>(c: Ctx) -> T fails { http.Answered } { c.req.json<T>()? }
+
+/// The raw body as text, or empty if it isn't UTF-8.
+pub fn Ctx.body_text(c: Ctx) -> str {
+    let b: [u8] = c.req.body_bytes()
+    try { http.text(b, 0, b.len())? } catch { std.Malformed { .. } => "" }
+}
+
+priv fn Ctx.finish(c: Ctx, move r: http.Response) -> http.Response {
+    if c.out_headers.len() == 0 { return move r }
+    let h: str = r.headers.clone()
+    h.push(c.out_headers)
+    http.Response { headers: h, ..r }
+}
+
+/// A plain-text answer.
+pub fn Ctx.text(c: Ctx, status: Status, body: str) -> http.Response {
+    c.finish(http.Response.text(status, body.clone()))
+}
+
+/// A JSON answer from raw JSON text you already built.
+pub fn Ctx.json_raw(c: Ctx, status: Status, body: str) -> http.Response {
+    c.finish(http.Response.text(status, body.clone()).with_content_type("application/json"))
+}
+
+/// A JSON answer from any `@derive(std.Json)` value.
+pub fn Ctx.json<T: std.Json>(c: Ctx, status: Status, value: T) -> http.Response {
+    c.finish(http.Response.json(status, value))
+}
+
+/// An HTML answer.
+pub fn Ctx.html(c: Ctx, status: Status, body: str) -> http.Response {
+    c.finish(http.Response.text(status, body.clone()).with_content_type("text/html; charset=utf-8"))
+}
+
+/// A structured error an agent can act on (RFC 9457 problem details, plus `hint`).
+pub fn Ctx.problem(c: Ctx, status: Status, code: str, detail: str, hint: str) -> http.Response {
+    c.finish(problem(status, code, detail, hint, ""))
+}

@@ -1,0 +1,108 @@
+namespace bono
+
+/// A small 64-bit mixer (splitmix64), so a seed gives varied but repeatable input.
+@overflow(wrap)
+fn mix(x: u64) -> u64 {
+    let z: u64 = x + 0x9E3779B97F4A7C15
+    let a: u64 = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9
+    let b: u64 = (a ^ (a >> 27)) * 0x94D049BB133111EB
+    b ^ (b >> 31)
+}
+
+fn body_of(res: http.Response) -> str { std.bytes.to_str(res.body.as_bytes()) ?? "" }
+
+fn ask(method: http.Method, target: str, headers: str, body: str) -> http.Response {
+    let app: App = demo_app()
+    let router: http.Router = match compile_or_none(app) {
+        .Some(r) => r,
+        .None => { assert false; return http.Response.status(500) },
+    }
+    app.answer_bytes(router, raw_request(method, target, if headers.contains("User-Agent") { headers.clone() } else { "User-Agent: test\r\n${headers}" }, body))
+}
+
+test "Hono's benchmark routes answer like Hono" {
+    let a = ask(.Get, "/", "", "")
+    assert a.status == 200 && body_of(a) == "Hi"
+    let b = ask(.Get, "/id/42?name=bun", "", "")
+    assert b.status == 200
+    assert body_of(b) == "42 bun"
+    assert b.headers.contains("x-powered-by: benchmark")
+    let c = ask(.Post, "/json", "Content-Type: application/json\r\n", "{\"hello\":\"world\"}")
+    assert c.status == 200 && body_of(c) == "{\"hello\":\"world\"}"
+}
+
+test "a bad input gets a problem with a hint" {
+    let r = ask(.Get, "/users/abc", "", "")
+    assert r.status == 400
+    let t = body_of(r)
+    assert t.contains("\"code\":\"invalid-input\"")
+    assert t.contains("\"name\":\"id\"")
+    let ok = ask(.Get, "/users/7", "", "")
+    assert ok.status == 200 && body_of(ok).contains("user 7")
+    assert ok.headers.contains("x-served-by: bono")
+    let big = ask(.Get, "/users/2000000", "", "")
+    assert big.status == 400
+}
+
+test "unknown paths and wrong methods are structured" {
+    let n = ask(.Get, "/nope", "", "")
+    assert n.status == 404 && body_of(n).contains("not-found")
+    let m = ask(.Delete, "/", "", "")
+    assert m.status == 405 && m.headers.contains("Allow")
+}
+
+test "the firewall blocks common attacks, plain or encoded" {
+    assert ask(.Get, "/id/1?name=%27%20or%20%271%27%3D%271", "", "").status == 403
+    assert ask(.Get, "/id/1?name=%253Cscript%253E", "", "").status == 403
+    assert ask(.Get, "/static/..%2f..%2fetc/passwd", "", "").status == 403
+    assert ask(.Get, "/.env", "", "").status == 403
+    let s = ask(.Get, "/", "User-Agent: sqlmap/1.7\r\n", "")
+    assert s.status == 403 && body_of(s).contains("\"code\":\"blocked\"")
+    assert ask(.Get, "/id/1?name=O%27Brien", "", "").status == 200
+}
+
+test "agent routes describe the app" {
+    let o = ask(.Get, "/openapi.json", "", "")
+    assert o.status == 200
+    let oj = body_of(o)
+    assert oj.contains("\"openapi\":\"3.1.0\"") && oj.contains("\"/users/{id}\"") && oj.contains("\"minimum\":1")
+    let _ = std.json.Value.parse(oj)?
+    let l = body_of(ask(.Get, "/llms.txt", "", ""))
+    assert l.contains("GET /users/:id") && l.contains("invalid-input")
+    let mf = body_of(ask(.Get, "/.well-known/bono.json", "", ""))
+    let _ = std.json.Value.parse(mf)?
+}
+
+test "MCP lists and calls tools through the same checks" {
+    let init = body_of(ask(.Post, "/mcp", "", "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}"))
+    assert init.contains("\"protocolVersion\"")
+    let list = body_of(ask(.Post, "/mcp", "", "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}"))
+    assert list.contains("\"get_users\"") && list.contains("\"readOnlyHint\":true")
+    let _ = std.json.Value.parse(list)?
+    let call = body_of(ask(.Post, "/mcp", "", "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"get_users\",\"arguments\":{\"id\":7}}}"))
+    assert call.contains("user 7") && call.contains("\"isError\":false")
+    let bad = body_of(ask(.Post, "/mcp", "", "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"get_users\",\"arguments\":{\"id\":0}}}"))
+    assert bad.contains("\"isError\":true") && bad.contains("invalid-input")
+}
+
+test "a route's parameters come back as sent" (seed: u64) {
+    let n: u64 = mix(seed) % 1_000_000 + 1
+    let r = ask(.Get, "/users/${n}", "", "")
+    assert r.status == 200
+    assert body_of(r).contains("\"id\":${n},")
+}
+
+test "SQL injection survives no amount of percent-encoding" (seed: u64) {
+    let payload: str = "' or '1'='1"
+    let enc: str = ""
+    for i in 0..payload.len() {
+        let b: u8 = payload.byte(i)
+        if (mix(seed + i) >> 7) % 2 == 0 && std.text.is_ascii_alnum(b) { std.text.push_ascii(mut enc, std.text.Ascii.check(b) ?? 63) } else {
+            enc.push("%")
+            let hex: str = "0123456789ABCDEF"
+            std.text.push_ascii(mut enc, std.text.Ascii.check(hex.byte((b / 16).to_u64())) ?? 63)
+            std.text.push_ascii(mut enc, std.text.Ascii.check(hex.byte((b % 16).to_u64())) ?? 63)
+        }
+    }
+    assert ask(.Get, "/id/1?name=${enc}", "", "").status == 403
+}

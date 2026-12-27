@@ -1,0 +1,156 @@
+/// Bono: a Hono-shaped web framework for Blood.
+///
+/// One route table drives everything: routing, input validation, structured errors, the WAF,
+/// the OpenAPI document, the MCP tool list and the llms.txt page. An agent reads the same
+/// table a person writes, so the docs cannot drift from the code.
+namespace bono
+
+/// An HTTP status the compiler checks: `c.text(700, "x")` is refused at compile time.
+pub type Status = u16 where self >= 100 && self <= 599
+
+/// What a middleware decides: run the next step, or answer now.
+pub enum Flow {
+    Next,
+    Stop(http.Response),
+}
+
+// Handlers are plain functions (fn(mut Ctx) -> http.Response) with no captures, so the app can store them
+// and an agent can read each one in isolation.
+
+/// One input rule, used for validation and written into OpenAPI and MCP schemas.
+@derive(Copy, Eq, Show)
+pub enum Kind {
+    /// Any text up to `max_len` bytes.
+    Text { max_len: u64 },
+    /// A whole number in `min..=max`.
+    Int { min: u64, max: u64 },
+    /// Letters, digits, `-` and `_` only, up to `max_len` bytes.
+    Slug { max_len: u64 },
+}
+
+/// Where an input comes from.
+@derive(Copy, Eq, Show)
+pub enum Source { Path, Query, Header }
+
+/// A declared input of a route.
+pub struct Input {
+    pub name: str
+    pub from: Source = Source.Path
+    pub kind: Kind = Kind.Text { max_len: 256 }
+    pub required: bool = true
+    pub about: str = ""
+}
+
+/// What a route says about itself, for people and agents.
+pub struct Doc {
+    pub summary: str = ""
+    pub inputs: Vec<Input> = []
+    /// A JSON Schema for the request body, or empty for none.
+    pub body_schema: str = ""
+    /// A JSON example of a successful answer.
+    pub example: str = ""
+    /// The MCP tool name; empty means one is made from the method and path.
+    pub tool: str = ""
+    /// Whether the route changes state. Agents should ask before calling an unsafe tool.
+    pub safe: bool = true
+}
+
+/// One registered route.
+pub struct Route {
+    pub method: http.Method
+    /// The Hono-style pattern as written: `/users/:id`, `/static/*`.
+    pub path: str
+    /// The same pattern in `pkg/http` syntax: `/users/{id}`, `/static/*rest`.
+    pub pattern: str
+    pub names: Vec<str>
+    pub run: fn(mut Ctx) -> http.Response
+    pub doc: Doc
+}
+
+/// One middleware, mounted on a path prefix (`"*"` or `""` mounts it everywhere).
+pub struct Middleware {
+    pub name: str
+    pub prefix: str
+    pub before: Option<fn(mut Ctx) -> Flow> = .None
+    pub after: Option<fn(Ctx, mut http.Response)> = .None
+}
+
+/// The application: a route table plus middleware. Build it with `App.new()`, then `get`,
+/// `post`, `use_before` and friends.
+pub struct App {
+    pub title: str = "Bono app"
+    pub version: str = "0.1.0"
+    pub about: str = ""
+    pub routes: Vec<Route> = []
+    pub middleware: Vec<Middleware> = []
+    pub waf: Option<WafConfig> = .None
+}
+
+pub fn App.new(title: str) -> App { App { title: title.clone() } }
+
+/// Turns a Hono pattern into a `pkg/http` pattern, and collects the parameter names.
+pub fn to_pattern(path: str, mut names: Vec<str>) -> str {
+    let out: str = ""
+    let segs: Vec<str> = path.split("/")
+    for i in 0..segs.len() {
+        let s: str = segs[i].clone()
+        if i > 0 { out.push("/") }
+        if s.starts_with(":") {
+            let n: str = s[1..s.len()]
+            out.push("{")
+            out.push(n)
+            out.push("}")
+            names.push(n.clone())
+        } else if s == "*" {
+            out.push("*rest")
+            names.push("rest")
+        } else {
+            out.push(s)
+        }
+    }
+    out
+}
+
+pub fn App.on(mut app: App, method: http.Method, path: str, run: fn(mut Ctx) -> http.Response, move doc: Doc) {
+    let names: Vec<str> = []
+    let pattern: str = to_pattern(path, mut names)
+    app.routes.push(Route { method, path: path.clone(), pattern, names, run, doc })
+}
+
+pub fn App.get(mut app: App, path: str, run: fn(mut Ctx) -> http.Response, move doc: Doc = Doc {}) {
+    app.on(.Get, path, run, move doc)
+}
+
+pub fn App.post(mut app: App, path: str, run: fn(mut Ctx) -> http.Response, move doc: Doc = Doc { safe: false }) {
+    app.on(.Post, path, run, move doc)
+}
+
+pub fn App.put(mut app: App, path: str, run: fn(mut Ctx) -> http.Response, move doc: Doc = Doc { safe: false }) {
+    app.on(.Put, path, run, move doc)
+}
+
+pub fn App.delete(mut app: App, path: str, run: fn(mut Ctx) -> http.Response, move doc: Doc = Doc { safe: false }) {
+    app.on(.Delete, path, run, move doc)
+}
+
+pub fn App.use_before(mut app: App, name: str, prefix: str, run: fn(mut Ctx) -> Flow) {
+    app.middleware.push(Middleware { name: name.clone(), prefix: prefix.clone(), before: .Some(run) })
+}
+
+pub fn App.use_after(mut app: App, name: str, prefix: str, run: fn(Ctx, mut http.Response)) {
+    app.middleware.push(Middleware { name: name.clone(), prefix: prefix.clone(), after: .Some(run) })
+}
+
+pub fn App.use_waf(mut app: App, move config: WafConfig) { app.waf = .Some(move config) }
+
+/// Whether a middleware mounted at `prefix` covers `path`.
+pub fn covers(prefix: str, path: [u8]) -> bool {
+    if prefix.len() == 0 || prefix == "*" { return true }
+    let p: [u8] = std.bytes.of_str(prefix).view_of()
+    let n: u64 = if prefix.ends_with("/*") { prefix.len() - 2 } else { prefix.len() }
+    if path.len() < n { return false }
+    for i in 0..n {
+        if path[i] != p[i] { return false }
+    }
+    path.len() == n || path[n] == '/' || prefix.ends_with("/*")
+}

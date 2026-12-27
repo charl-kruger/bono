@@ -1,0 +1,6 @@
+*.wasm
+*.wasm.bin.js
+bono-demo
+bench/load/load
+bench/hono/hono-src
+.blood/

@@ -1,0 +1,21 @@
+/// The WebAssembly entry: raw HTTP/1.1 request bytes in, raw response bytes out. A small JS shim
+/// turns a Workers `Request` into these bytes and the bytes back into a `Response`.
+namespace bono
+
+/// Answers one request with `demo_app`. Writes the response into `out` and returns its length, or
+/// minus the length needed when `out` is too small.
+@export("bono_handle")
+pub fn bono_handle(req: [u8], mut out: [u8]) -> i32 {
+    let app: App = demo_app()
+    let res: http.Response = match compile_or_none(app) {
+        .Some(router) => app.answer_bytes(router, std.bytes.Bytes.from_vec(req.to_vec())),
+        .None => problem(500, "route-conflict", "Two routes overlap.", "", ""),
+    }
+    let tx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256 + res.body.len())
+    http.write_response(mut tx, move res, b"Thu, 01 Jan 1970 00:00:00 GMT", true, http.BodyMode.Full)
+    let n: u64 = tx.len()
+    if n > out.len() { return -(n.to_i32()) }
+    let v: [u8] = tx.view_of()
+    for i in 0..n { out[i] = v[i] }
+    n.to_i32()
+}
