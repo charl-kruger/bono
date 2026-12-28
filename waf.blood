@@ -30,38 +30,29 @@ pub struct Rule {
 
 /// The built-in signatures. Each is matched against lowercased, twice percent-decoded text.
 pub fn rules() -> Vec<Rule> {
-    [
-        Rule { id: "traversal-1", category: "path-traversal", score: 5, needle: "../" },
-        Rule { id: "traversal-2", category: "path-traversal", score: 5, needle: "..\\" },
-        Rule { id: "traversal-3", category: "path-traversal", score: 5, needle: "/etc/passwd" },
-        Rule { id: "sqli-1", category: "sql-injection", score: 5, needle: "union select" },
-        Rule { id: "sqli-2", category: "sql-injection", score: 5, needle: "' or '1'='1" },
-        Rule { id: "sqli-3", category: "sql-injection", score: 3, needle: " or 1=1" },
-        Rule { id: "sqli-4", category: "sql-injection", score: 4, needle: "sleep(" },
-        Rule { id: "sqli-5", category: "sql-injection", score: 5, needle: "information_schema" },
-        Rule { id: "sqli-6", category: "sql-injection", score: 4, needle: "; drop table" },
-        Rule { id: "sqli-7", category: "sql-injection", score: 3, needle: "'--" },
-        Rule { id: "xss-1", category: "xss", score: 5, needle: "<script" },
-        Rule { id: "xss-2", category: "xss", score: 4, needle: "javascript:" },
-        Rule { id: "xss-3", category: "xss", score: 4, needle: "onerror=" },
-        Rule { id: "xss-4", category: "xss", score: 4, needle: "onload=" },
-        Rule { id: "xss-5", category: "xss", score: 3, needle: "<svg" },
-        Rule { id: "rce-1", category: "command-injection", score: 5, needle: "$(" },
-        Rule { id: "rce-2", category: "command-injection", score: 4, needle: ";cat " },
-        Rule { id: "rce-3", category: "command-injection", score: 4, needle: "|sh" },
-        Rule { id: "rce-4", category: "command-injection", score: 5, needle: "cmd.exe" },
-        Rule { id: "probe-1", category: "probe", score: 5, needle: "/.env" },
-        Rule { id: "probe-2", category: "probe", score: 5, needle: "/.git/" },
-        Rule { id: "probe-3", category: "probe", score: 4, needle: "/wp-login.php" },
-        Rule { id: "probe-4", category: "probe", score: 4, needle: "/xmlrpc.php" },
-        Rule { id: "probe-5", category: "probe", score: 4, needle: "/phpmyadmin" },
-        Rule { id: "probe-6", category: "probe", score: 5, needle: "/.aws/" },
-    ]
+    let out: Vec<Rule> = []
+    for k in 0..RULE_COUNT {
+        out.push(Rule { id: RULE_IDS[k], category: RULE_CATEGORIES[k], score: RULE_SCORES[k], needle: RULE_NEEDLES[k] })
+    }
+    out
 }
 
+pub const RULE_COUNT: u64 = 25
+pub const RULE_IDS: [str; 25] = ["traversal-1", "traversal-2", "traversal-3", "sqli-1", "sqli-2", "sqli-3", "sqli-4", "sqli-5", "sqli-6", "sqli-7", "xss-1", "xss-2", "xss-3", "xss-4", "xss-5", "rce-1", "rce-2", "rce-3", "rce-4", "probe-1", "probe-2", "probe-3", "probe-4", "probe-5", "probe-6"]
+pub const RULE_CATEGORIES: [str; 25] = ["path-traversal", "path-traversal", "path-traversal", "sql-injection", "sql-injection", "sql-injection", "sql-injection", "sql-injection", "sql-injection", "sql-injection", "xss", "xss", "xss", "xss", "xss", "command-injection", "command-injection", "command-injection", "command-injection", "probe", "probe", "probe", "probe", "probe", "probe"]
+pub const RULE_SCORES: [u64; 25] = [5, 5, 5, 5, 5, 5, 4, 5, 4, 3, 5, 4, 4, 4, 3, 5, 4, 4, 5, 5, 5, 4, 4, 4, 5]
+/// Each needle's bytes as a 256-bit set, four words per rule, for a fast first check.
+pub const RULE_MASKS: [u64; 100] = [0xc00000000000, 0x0, 0x0, 0x0, 0x400000000000, 0x10000000, 0x0, 0x0, 0x800000000000, 0x99003a00000000, 0x0, 0x0, 0x100000000, 0x38d22800000000, 0x0, 0x0, 0x2002008100000000, 0x4800000000000, 0x0, 0x0, 0x2002000100000000, 0x4800000000000, 0x0, 0x0, 0x10000000000, 0x9102000000000, 0x0, 0x0, 0x0, 0x1ce36a80000000, 0x0, 0x0, 0x800000100000000, 0x15903600000000, 0x0, 0x0, 0x208000000000, 0x0, 0x0, 0x0, 0x1000000000000000, 0x1d020800000000, 0x0, 0x0, 0x400000000000000, 0x5d060a00000000, 0x0, 0x0, 0x2000000000000000, 0x4c02000000000, 0x0, 0x0, 0x2000000000000000, 0xd01200000000, 0x0, 0x0, 0x1000000000000000, 0x48008000000000, 0x0, 0x0, 0x11000000000, 0x0, 0x0, 0x0, 0x800000100000000, 0x10000a00000000, 0x0, 0x0, 0x0, 0x1008010000000000, 0x0, 0x0, 0x400000000000, 0x100203800000000, 0x0, 0x0, 0xc00000000000, 0x40402000000000, 0x0, 0x0, 0xc00000000000, 0x10028000000000, 0x0, 0x0, 0xe00000000000, 0x81d38000000000, 0x0, 0x0, 0xc00000000000, 0x105310800000000, 0x0, 0x0, 0x800000000000, 0x201631200000000, 0x0, 0x0, 0xc00000000000, 0x88000200000000, 0x0, 0x0]
+pub const SCANNER_MASKS: [u64; 44] = [0x0, 0xb300200000000, 0x0, 0x0, 0x0, 0x10ca0000000000, 0x0, 0x0, 0x0, 0x1600200000000, 0x0, 0x0, 0x0, 0x8600a00000000, 0x0, 0x0, 0x0, 0x404008600000000, 0x0, 0x0, 0x0, 0x20522800000000, 0x0, 0x0, 0x0, 0x89400a00000000, 0x0, 0x0, 0x0, 0x130422a00000000, 0x0, 0x0, 0x0, 0x3c80a400000000, 0x0, 0x0, 0x0, 0x3c023400000000, 0x0, 0x0, 0x0, 0x204011200000000, 0x0, 0x0]
+pub const RULE_NEEDLES: [str; 25] = ["../", "..\\", "/etc/passwd", "union select", "' or '1'='1", " or 1=1", "sleep(", "information_schema", "; drop table", "'--", "<script", "javascript:", "onerror=", "onload=", "<svg", "$(", ";cat ", "|sh", "cmd.exe", "/.env", "/.git/", "/wp-login.php", "/xmlrpc.php", "/phpmyadmin", "/.aws/"]
+
 /// Scanner and attack-tool user agents.
+pub const SCANNERS: [str; 11] = ["sqlmap", "nikto", "nmap", "masscan", "zgrab", "nuclei", "wpscan", "acunetix", "gobuster", "dirbuster", "hydra"]
+
 pub fn scanner_agents() -> Vec<str> {
-    ["sqlmap", "nikto", "nmap", "masscan", "zgrab", "nuclei", "wpscan", "acunetix", "gobuster", "dirbuster", "hydra"]
+    let out: Vec<str> = []
+    for s in SCANNERS { out.push(s.clone()) }
+    out
 }
 
 /// Lowercases and percent-decodes `raw` twice (to catch `%252e`), keeping bytes it can't decode.
@@ -75,6 +66,14 @@ pub fn normalize(raw: [u8]) -> str {
         if c < 128 { std.text.push_ascii(mut out, std.text.Ascii.check(c) ?? 63) } else { out.push("?") }
     }
     out
+}
+
+/// Whether `raw` needs decoding or lowercasing before it can be scanned.
+priv fn needs_normalize(raw: [u8]) -> bool {
+    for b in raw {
+        if b == '%' || b == '+' || b >= 128 || (b >= 'A' && b <= 'Z') { return true }
+    }
+    false
 }
 
 priv fn hex_val(b: u8) -> u64 {
@@ -105,13 +104,69 @@ pub fn decode_bytes(raw: [u8]) -> Vec<u8> {
     out
 }
 
-/// The score and rule ids a piece of text sets off.
-pub fn score_text(text: str, mut score: u64, mut fired: Vec<str>) {
-    for r in rules() {
-        if text.contains(r.needle) {
-            score += r.score
-            fired.push(r.id.clone())
+/// Which byte values occur in `text`, lowercased, as a 256-bit set.
+priv fn byte_set(text: [u8]) -> [u64; 4] {
+    let set: [u64; 4] = [0, 0, 0, 0]
+    for b in text {
+        let c: u64 = std.text.ascii_lower(b).to_u64()
+        set[c >> 6] = set[c >> 6] | (1 << (c & 63))
+    }
+    set
+}
+
+/// Whether every byte of `needle` is in `set`. A cheap test that rules out most signatures
+/// without searching for them.
+priv fn may_contain(set: [u64; 4], needle: [u8]) -> bool {
+    for b in needle {
+        let c: u64 = b.to_u64()
+        if set[c >> 6] & (1 << (c & 63)) == 0 { return false }
+    }
+    true
+}
+
+/// Whether `hay` contains the lowercase `needle`, ignoring ASCII case in `hay`.
+priv fn contains_ci(hay: [u8], needle: [u8]) -> bool {
+    let n: u64 = needle.len()
+    if n == 0 { return true }
+    if hay.len() < n { return false }
+    for i in 0..hay.len() - n + 1 {
+        let ok: bool = true
+        for j in 0..n {
+            if std.text.ascii_lower(hay[i + j]) != needle[j] { ok = false; break }
         }
+        if ok { return true }
+    }
+    false
+}
+
+/// Whether `set` holds every byte of entry `k` in `masks` (four words per entry).
+priv fn has_all(set: [u64; 4], masks: [u64], k: u64) -> bool {
+    let at: u64 = k * 4
+    (set[0] & masks[at]) == masks[at] && (set[1] & masks[at + 1]) == masks[at + 1]
+        && (set[2] & masks[at + 2]) == masks[at + 2] && (set[3] & masks[at + 3]) == masks[at + 3]
+}
+
+/// The score and rule ids a piece of normalized text sets off.
+priv fn score_bytes(text: [u8], mut score: u64, mut fired: Vec<str>) {
+    let set: [u64; 4] = byte_set(text)
+    for k in 0..RULE_COUNT {
+        let needle: [u8] = RULE_NEEDLES[k]
+        if needle.len() <= text.len() && has_all(set, RULE_MASKS, k) && text.find(0, text.len(), needle) < text.len() {
+            score += RULE_SCORES[k]
+            fired.push(RULE_IDS[k].clone())
+        }
+    }
+}
+
+/// The score and rule ids a piece of text sets off. Text that is already lowercase and has no
+/// escapes is scanned in place; anything else is normalized first.
+pub fn score_text(text: [u8], mut score: u64, mut fired: Vec<str>) {
+    if needs_normalize(text) {
+        let t: str = normalize(text)
+        let tb: [u8] = t
+        score_bytes(tb, mut score, mut fired)
+    } else {
+        score_bytes(text, mut score, mut fired)
     }
 }
 
@@ -119,29 +174,44 @@ pub fn score_text(text: str, mut score: u64, mut fired: Vec<str>) {
 pub fn waf_score(cfg: WafConfig, req: http.Request) -> (u64, Vec<str>) {
     let score: u64 = 0
     let fired: Vec<str> = []
-    let target_s: str = http.target(req.rx.view_of(), req.head)
-    let target: Vec<u8> = std.bytes.of_str(target_s)
-    if target.len() > cfg.max_target {
-        score += 5
-        fired.push("target-too-long")
-    }
-    score_text(normalize(target), mut score, mut fired)
-    let ua: str = std.text.ascii_lower_str(req.header("user-agent") ?? "")
-    if ua.len() == 0 {
-        score += 2
-        fired.push("no-user-agent")
-    } else {
-        for s in scanner_agents() {
-            if ua.contains(s) {
-                score += 5
-                fired.push("scanner-${s}")
-            }
+    {
+        let rx: [u8] = req.rx.view_of()
+        let off: u64 = req.head.target.off.to_u64()
+        let target: [u8] = rx[off..off + req.head.target.len.to_u64()]
+        if target.len() > cfg.max_target {
+            score += 5
+            fired.push("target-too-long")
         }
+        score_text(target, mut score, mut fired)
+    }
+    match req.header("user-agent") {
+        .Some(ua) => {
+            let raw: [u8] = ua
+            let set: [u64; 4] = byte_set(raw)
+            for k in 0..SCANNERS.len() {
+                let s: str = SCANNERS[k]
+                let sb: [u8] = s
+                if has_all(set, SCANNER_MASKS, k) {
+                    if contains_ci(raw, sb) {
+                        score += 5
+                        fired.push("scanner-${s}")
+                    }
+                }
+            }
+            if raw.len() == 0 {
+                score += 2
+                fired.push("no-user-agent")
+            }
+        },
+        .None => {
+            score += 2
+            fired.push("no-user-agent")
+        },
     }
     let body: [u8] = req.body_bytes()
     if body.len() > 0 {
         let n: u64 = std.num.min(body.len(), cfg.scan_body)
-        score_text(normalize(body[0..n]), mut score, mut fired)
+        score_text(body[0..n], mut score, mut fired)
     }
     (score, fired)
 }

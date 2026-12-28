@@ -11,11 +11,12 @@
 - `Ctx`: `param(name)`, `query(key)`, `header_in(name)`, `body_text()`, `json_body<T>()`, `set/get`, `header(name, value)`, and responses `text`, `json`, `json_raw`, `html`, `problem(status, code, detail, hint)`.
 - Middleware: `app.use_before(name, prefix, fn(mut Ctx) -> Flow)` returns `.Next` or `.Stop(response)`; `app.use_after(name, prefix, fn(Ctx, mut http.Response))`.
 - Firewall: `app.use_waf(WafConfig { mode: .Block | .Monitor, block_score: 5 })`.
+- `app.reads_headers(["authorization"])` declares the only request headers your own code reads, so the wasm host copies just those. Leave it off to pass every header.
 
 ## Serving
 
 - Native: `provide { std.sys.Host, Serve(move app) } { http.serve(port)? }` inside `main`.
-- Wasm: the export `bono_handle(request bytes, out buffer) -> length`; `wasm/worker.mjs` is a Workers-style `fetch` shim.
+- Wasm: the export `bono_handle(request bytes, out buffer) -> length` and `bono_handle_headers(out)` for the header plan; `wasm/worker.mjs` is the Workers entry, `wasm/local.mjs` the Bun, Node and Deno one.
 
 ## Built-in routes
 
@@ -23,4 +24,4 @@
 
 ## Errors
 
-- Codes: invalid-input (400), blocked (403), not-found (404), wrong-method (405). Each has `hint` and `errors[]`.
+- Codes: invalid-input (400), bad-json (400), blocked (403), not-found (404), wrong-method (405). Each has `hint` and `errors[]`.

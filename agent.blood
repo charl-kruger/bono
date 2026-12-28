@@ -10,7 +10,7 @@ pub fn agent_paths() -> Vec<(http.Method, str)> {
 /// Adds the app's routes, then the agent routes, to `b`. Route ids are positions in `app.routes`.
 pub fn App.register(app: App, mut b: http.RouterBuilder) fails { http.RouteConflict } {
     for i in 0..app.routes.len() {
-        b.add(app.routes[i].method, app.routes[i].pattern, i.to_u32())?
+        b.add(app.routes[i].method, app.routes[i].pattern(), i.to_u32())?
     }
     let n: u64 = app.routes.len()
     let extra: Vec<(http.Method, str)> = agent_paths()
@@ -26,8 +26,9 @@ pub fn App.compile(app: App) -> http.Router fails { http.RouteConflict } {
     b.compile()?
 }
 
-/// Matches `req` against `router` and fills in its route id, parameters and pattern.
-pub fn route_into(router: http.Router, mut req: http.Request) {
+/// Matches `req` against a compiled `pkg/http` router and fills in its route id, parameters and
+/// pattern. The native server does this itself; tests use it to check `route_into` agrees.
+pub fn route_into_http(router: http.Router, mut req: http.Request) {
     let spans: [http.ParamSpan; 16] = [http.ParamSpan { off: 0, len: 0 }; 16]
     let target_off: u64 = req.head.target.off.to_u64()
     let status: u16 = 404
@@ -69,13 +70,13 @@ pub fn route_into(router: http.Router, mut req: http.Request) {
 
 /// Parses raw HTTP/1.1 request bytes, routes and answers them. Used by tests, the MCP endpoint
 /// and the WebAssembly build.
-pub fn App.answer_bytes(app: App, router: http.Router, move rx: std.bytes.Bytes) -> http.Response {
+pub fn App.answer_bytes(app: App, move rx: std.bytes.Bytes) -> http.Response {
     let scan: u64 = 0
     match http.next_request(rx.view_of(), mut scan, 1_048_576) {
         .Whole { req: wire } => {
             let req: http.Request = http.Request.from_wire(wire, move rx)
-            route_into(router, mut req)
-            app.run(router, mut req)
+            route_into(app, mut req)
+            app.run(mut req)
         },
         .More => problem(400, "incomplete", "The request ended early.", "", ""),
         .Refused { status, at: _ } => problem(Status.check(status) ?? 400, "refused", "The request could not be parsed.", "", ""),
@@ -137,14 +138,15 @@ pub fn App.openapi(app: App) -> str {
     b.push("},\"paths\":{")
     let done: Vec<str> = []
     for r in app.routes {
-        if done.contains(r.pattern) { continue }
+        let rp: str = r.pattern()
+        if done.contains(rp) { continue }
         if done.len() > 0 { b.push(",") }
-        done.push(r.pattern.clone())
-        b.push(q(r.pattern))
+        done.push(rp.clone())
+        b.push(q(rp))
         b.push(":{")
         let first: bool = true
         for s in app.routes {
-            if s.pattern != r.pattern { continue }
+            if s.path != r.path { continue }
             if !first { b.push(",") }
             first = false
             b.push(q(std.text.ascii_lower_str(http.method_name(s.method))))
@@ -308,7 +310,7 @@ priv fn plain(v: str) -> bool {
 }
 
 /// Runs an MCP tool by calling its route inside the app, through the same WAF and validation.
-pub fn App.call_tool(app: App, router: http.Router, name: str, args: std.json.Cursor) -> str {
+pub fn App.call_tool(app: App, name: str, args: std.json.Cursor) -> str {
     for r in app.routes {
         if r.tool_name() != name { continue }
         let target: str = ""
@@ -343,7 +345,7 @@ pub fn App.call_tool(app: App, router: http.Router, name: str, args: std.json.Cu
         }
         let headers: str = "User-Agent: bono-mcp\r\n"
         if body.len() > 0 { headers.push("Content-Type: application/json\r\n") }
-        let res: http.Response = app.answer_bytes(router, raw_request(r.method, target, headers, body))
+        let res: http.Response = app.answer_bytes(raw_request(r.method, target, headers, body))
         let text: str = try { http.text(res.body.as_bytes(), 0, res.body.len())? } catch { std.Malformed { .. } => "" }
         let is_err: bool = res.status >= 400
         return "{\"content\":[{\"type\":\"text\",\"text\":${q(text)}}],\"isError\":${if is_err { "true" } else { "false" }}}"
@@ -356,7 +358,7 @@ priv fn tool_error(msg: str) -> str {
 }
 
 /// Answers one MCP JSON-RPC message (streamable HTTP, JSON replies only).
-pub fn App.mcp(app: App, router: http.Router, body: [u8]) -> http.Response {
+pub fn App.mcp(app: App, body: [u8]) -> http.Response {
     let root: std.json.Cursor = std.json.Cursor.new(body)
     let id: str = try {
         match root.opt_field("id")? {
@@ -374,18 +376,18 @@ pub fn App.mcp(app: App, router: http.Router, body: [u8]) -> http.Response {
             let params: std.json.Cursor = try { root.field("params")? } catch { std.json.Bad { .. } => return rpc_error(id, "-32602", "params is missing") }
             let name: str = try { params.str_or("name", "")? } catch { std.json.Bad { .. } => "" }
             let args: std.json.Cursor = try { params.opt_field("arguments")? ?? std.json.Cursor.new(b"{}") } catch { std.json.Bad { .. } => std.json.Cursor.new(b"{}") }
-            rpc_result(id, app.call_tool(router, name, args))
+            rpc_result(id, app.call_tool(name, args))
         },
         _ => rpc_error(id, "-32601", "Method not found: ${method}"),
     }
 }
 
 /// Answers the built-in agent route number `idx`.
-pub fn App.agent_route(app: App, router: http.Router, idx: u64, req: http.Request) -> http.Response {
+pub fn App.agent_route(app: App, idx: u64, req: http.Request) -> http.Response {
     match idx {
         0 => http.Response.text(200, app.openapi()).with_content_type("application/json"),
         1 => http.Response.text(200, app.llms_txt()).with_content_type("text/plain; charset=utf-8"),
         2 => http.Response.text(200, app.manifest()).with_content_type("application/json"),
-        _ => app.mcp(router, req.body_bytes()),
+        _ => app.mcp(req.body_bytes()),
     }
 }

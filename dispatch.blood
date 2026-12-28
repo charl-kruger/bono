@@ -1,31 +1,53 @@
 namespace bono
 
 /// JSON-quotes `s`.
-pub fn q(s: str) -> str { std.json.encode<str>(s) }
+pub fn q(s: str) -> str {
+    let b: [u8] = s
+    for c in b {
+        if c < 32 || c == '"' || c == '\\' || c >= 127 { return std.json.encode<str>(s) }
+    }
+    let out: str = std.text.with_capacity(s.len() + 2)
+    out.push("\"")
+    out.push(s)
+    out.push("\"")
+    out
+}
+
+/// Appends `s` to `out` as a JSON string.
+pub fn push_q(mut out: str, s: str) {
+    let b: [u8] = s
+    for c in b {
+        if c < 32 || c == '"' || c == '\\' || c >= 127 { out.push(std.json.encode<str>(s)); return }
+    }
+    out.push("\"")
+    out.push(s)
+    out.push("\"")
+}
 
 /// A problem+json answer: `code` is a stable machine name, `hint` says how to fix the call.
 pub fn problem(status: Status, code: str, detail: str, hint: str, errors_json: str) -> http.Response {
-    let b: str = "{\"type\":"
-    b.push(q("bono:${code}"))
-    b.push(",\"code\":")
-    b.push(q(code))
+    let b: str = std.text.with_capacity(64 + 2 * code.len() + detail.len() + hint.len() + errors_json.len())
+    // Codes are bono's own kebab-case names, so they need no escaping in the type URI.
+    b.push("{\"type\":\"bono:")
+    b.push(code)
+    b.push("\",\"code\":")
+    push_q(mut b, code)
     b.push(",\"status\":")
     std.text.push_u64(mut b, status.to_u64())
     b.push(",\"detail\":")
-    b.push(q(detail))
+    push_q(mut b, detail)
     if hint.len() > 0 {
         b.push(",\"hint\":")
-        b.push(q(hint))
+        push_q(mut b, hint)
     }
     if errors_json.len() > 0 {
         b.push(",\"errors\":")
         b.push(errors_json)
     }
     b.push(",\"docs\":\"/llms.txt\"}")
-    http.Response.text(status, b).with_content_type("application/problem+json")
+    http.Response.text(status, move b).with_content_type("application/problem+json")
 }
 
-/// Describes a rule in words, for error hints and docs.
 pub fn Kind.describe(k: Kind) -> str {
     match k {
         .Text { max_len } => "text, at most ${max_len} bytes",
@@ -64,7 +86,7 @@ pub fn Source.name(s: Source) -> str {
 /// Validates the route's declared inputs. Returns a 400 answer listing every bad input.
 pub fn validate(c: Ctx, doc: Doc) -> Option<http.Response> {
     if doc.inputs.len() == 0 { return .None }
-    let errs: str = ""
+    let errs: str = std.text.with_capacity(160)
     let hint: str = ""
     for input in doc.inputs {
         let got: Option<str> = match input.from {
@@ -77,21 +99,22 @@ pub fn validate(c: Ctx, doc: Doc) -> Option<http.Response> {
             .Some(v) => input.kind.check(v),
         }
         if reason is .Some(why) {
-            if errs.len() > 0 { errs.push(",") }
-            errs.push("{\"in\":")
-            errs.push(q(input.from.name()))
+            errs.push(if errs.len() > 0 { ",{\"in\":" } else { "[{\"in\":" })
+            push_q(mut errs, input.from.name())
             errs.push(",\"name\":")
-            errs.push(q(input.name))
+            push_q(mut errs, input.name)
             errs.push(",\"problem\":")
-            errs.push(q(why))
+            push_q(mut errs, why)
             errs.push(",\"expected\":")
-            errs.push(q(input.kind.describe()))
+            let expected: str = input.kind.describe()
+            push_q(mut errs, expected)
             errs.push("}")
-            if hint.len() == 0 { hint = "Send ${input.from.name()} '${input.name}' as ${input.kind.describe()}." }
+            if hint.len() == 0 { hint = "Send ${input.from.name()} '${input.name}' as ${expected}." }
         }
     }
     if errs.len() == 0 { return .None }
-    .Some(problem(400, "invalid-input", "Some inputs did not pass the route's rules.", hint, "[${errs}]"))
+    errs.push("]")
+    .Some(problem(400, "invalid-input", "Some inputs did not pass the route's rules.", hint, errs))
 }
 
 /// The empty request used while a request is lent to a context.
@@ -111,11 +134,11 @@ pub fn blank_request() -> http.Request {
 }
 
 /// Runs one matched or unmatched request through the app: WAF, middleware, validation, handler.
-pub fn App.run(app: App, router: http.Router, mut req: http.Request) -> http.Response {
+pub fn App.run(app: App, mut req: http.Request) -> http.Response {
     let total: u64 = app.routes.len()
     // Agent routes come after the app's own routes.
     if req.match_status == 200 && req.route_id.to_u64() >= total {
-        return app.agent_route(router, req.route_id.to_u64() - total, req)
+        return app.agent_route(req.route_id.to_u64() - total, req)
     }
     if req.match_status == 405 {
         return problem(405, "wrong-method", "This path does not take that method.", "Use one of: ${req.allow}", "")
@@ -148,6 +171,7 @@ pub fn App.run(app: App, router: http.Router, mut req: http.Request) -> http.Res
         } else {
             c.validated = true
             let run = route.run
+            // The checker can't see that a stored handler's answer owns its data, so it is copied.
             answer = .Some(run(mut c).clone())
         }
     }

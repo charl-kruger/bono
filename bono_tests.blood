@@ -13,11 +13,69 @@ fn body_of(res: http.Response) -> str { std.bytes.to_str(res.body.as_bytes()) ??
 
 fn ask(method: http.Method, target: str, headers: str, body: str) -> http.Response {
     let app: App = demo_app()
+    app.answer_bytes(raw_request(method, target, if headers.contains("User-Agent") { headers.clone() } else { "User-Agent: test\r\n${headers}" }, body))
+}
+
+/// Routes `target` with both bono's matcher and the native `pkg/http` router, and checks they
+/// agree on status, route and parameters.
+fn agree(app: App, router: http.Router, method: http.Method, target: str) -> bool {
+    let a: Option<http.Request> = parsed(raw_request(method, target, "User-Agent: t\r\n", ""))
+    let b: Option<http.Request> = parsed(raw_request(method, target, "User-Agent: t\r\n", ""))
+    match (a, b) {
+        (.Some(x), .Some(y)) => {
+            route_into(app, mut x)
+            route_into_http(router, mut y)
+            if x.match_status != y.match_status { return false }
+            if x.match_status != 200 { return true }
+            if x.route_id != y.route_id || x.param_count != y.param_count { return false }
+            for i in 0..x.param_count.to_u64() {
+                if x.param(i) != y.param(i) { return false }
+            }
+            true
+        },
+        _ => true,
+    }
+}
+
+fn parsed(move rx: std.bytes.Bytes) -> Option<http.Request> {
+    let scan: u64 = 0
+    match http.next_request(rx.view_of(), mut scan, 1_048_576) {
+        .Whole { req: wire } => .Some(http.Request.from_wire(wire, move rx)),
+        _ => .None,
+    }
+}
+
+test "bono's matcher agrees with the native router" {
+    let app: App = demo_app()
     let router: http.Router = match compile_or_none(app) {
         .Some(r) => r,
-        .None => { assert false; return http.Response.status(500) },
+        .None => { assert false; return },
     }
-    app.answer_bytes(router, raw_request(method, target, if headers.contains("User-Agent") { headers.clone() } else { "User-Agent: test\r\n${headers}" }, body))
+    let paths: Vec<str> = ["/", "/json", "/id/1", "/id/abc", "/id/", "/id/1/2", "/users/7", "/users", "/nope",
+                           "/openapi.json", "/llms.txt", "/.well-known/bono.json", "/mcp", "/id/x%20y", "//"]
+    for p in paths {
+        assert agree(app, router, .Get, p)
+        assert agree(app, router, .Post, p)
+        assert agree(app, router, .Delete, p)
+    }
+}
+
+test "bono's matcher agrees with the native router on random paths" (seed: u64) {
+    let app: App = demo_app()
+    let router: http.Router = match compile_or_none(app) {
+        .Some(r) => r,
+        .None => { assert false; return },
+    }
+    let parts: Vec<str> = ["id", "users", "json", "1", "abc", "mcp", "llms.txt", "openapi.json", "x-y", ""]
+    let x: u64 = mix(seed)
+    let target: str = ""
+    let n: u64 = 1 + x % 4
+    for k in 0..n {
+        target.push("/")
+        target.push(parts[(mix(x + k) % parts.len())])
+    }
+    let m: http.Method = if x % 3 == 0 { .Post } else { .Get }
+    assert agree(app, router, m, target)
 }
 
 test "Hono's benchmark routes answer like Hono" {
@@ -59,6 +117,18 @@ test "the firewall blocks common attacks, plain or encoded" {
     let s = ask(.Get, "/", "User-Agent: sqlmap/1.7\r\n", "")
     assert s.status == 403 && body_of(s).contains("\"code\":\"blocked\"")
     assert ask(.Get, "/id/1?name=O%27Brien", "", "").status == 200
+    assert ask(.Get, "/id/1?name=1%27%20OR%201%3D1--", "", "").status == 403
+    assert ask(.Get, "/", "User-Agent: Mozilla/5.0 (compatible; Nuclei)\r\n", "").status == 403
+}
+
+test "the JSON echo takes one JSON value and refuses the rest" {
+    let ct: str = "Content-Type: application/json\r\n"
+    let ok = ask(.Post, "/json", ct, "{\"a\":[1,2]}")
+    assert ok.status == 200 && body_of(ok) == "{\"a\":[1,2]}"
+    assert ask(.Post, "/json", ct, "{\"a\":").status == 400
+    assert ask(.Post, "/json", ct, "{} {}").status == 400
+    let bad = ask(.Post, "/json", ct, "not json")
+    assert bad.status == 400 && body_of(bad).contains("\"code\":\"bad-json\"")
 }
 
 test "agent routes describe the app" {

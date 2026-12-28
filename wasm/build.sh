@@ -1,6 +1,5 @@
 #!/bin/sh
-# Builds bono for wasm and inlines it for worker.mjs, which imports it as a module.
+# Builds bono for wasm: wasm/bono.wasm, imported by worker.mjs (Workers) and local.mjs (Bun, Node).
 set -e
 cd "$(dirname "$0")/.."
-blood build --target wasm32-unknown-unknown --emit cdylib --release -o wasm/bono.wasm
-node -e 'const fs=require("fs");const b=fs.readFileSync("wasm/bono.wasm");fs.writeFileSync("wasm/bono.wasm.bin.js","export default Uint8Array.from(atob(\""+b.toString("base64")+"\"), c => c.charCodeAt(0))\n")'
+blood build --target wasm32-unknown-unknown --emit cdylib --release --opt ${OPT:-3} --lto full -o wasm/bono.wasm

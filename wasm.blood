@@ -1,5 +1,7 @@
-/// The WebAssembly entry: raw HTTP/1.1 request bytes in, raw response bytes out. A small JS shim
-/// turns a Workers `Request` into these bytes and the bytes back into a `Response`.
+/// The WebAssembly entry. The JS shim writes raw HTTP/1.1 request bytes straight into wasm memory;
+/// bono answers in a compact form the shim turns into a `Response` with no HTTP parsing:
+/// `status u16 LE | content-type length u16 LE | header-lines length u32 LE | content-type |
+/// header lines (`Name: value\r\n`) | body`.
 namespace bono
 
 /// Answers one request with `demo_app`. Writes the response into `out` and returns its length, or
@@ -7,15 +9,56 @@ namespace bono
 @export("bono_handle")
 pub fn bono_handle(req: [u8], mut out: [u8]) -> i32 {
     let app: App = demo_app()
-    let res: http.Response = match compile_or_none(app) {
-        .Some(router) => app.answer_bytes(router, std.bytes.Bytes.from_vec(req.to_vec())),
-        .None => problem(500, "route-conflict", "Two routes overlap.", "", ""),
-    }
-    let tx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256 + res.body.len())
-    http.write_response(mut tx, move res, b"Thu, 01 Jan 1970 00:00:00 GMT", true, http.BodyMode.Full)
-    let n: u64 = tx.len()
+    let res: http.Response = app.answer_bytes(std.bytes.Bytes.from_vec(req.to_vec()))
+    write_compact(res, mut out)
+}
+
+/// Answers one request with `plain_app`, Hono's three benchmark routes with nothing else on.
+@export("bono_plain")
+pub fn bono_plain(req: [u8], mut out: [u8]) -> i32 {
+    let app: App = plain_app()
+    let res: http.Response = app.answer_bytes(std.bytes.Bytes.from_vec(req.to_vec()))
+    write_compact(res, mut out)
+}
+
+/// Writes `demo_app`'s header plan (see `App.header_plan`) into `out`; returns its length.
+@export("bono_handle_headers")
+pub fn bono_handle_headers(mut out: [u8]) -> i32 { write_text(demo_app().header_plan(), mut out) }
+
+/// Writes `plain_app`'s header plan into `out`; returns its length.
+@export("bono_plain_headers")
+pub fn bono_plain_headers(mut out: [u8]) -> i32 { write_text(plain_app().header_plan(), mut out) }
+
+/// Copies `text` into `out`; returns its length, or minus the length needed.
+pub fn write_text(text: str, mut out: [u8]) -> i32 {
+    let b: [u8] = text
+    if b.len() > out.len() { return -(b.len().to_i32()) }
+    std.slice.copy_from(mut out[0..b.len()], b)
+    b.len().to_i32()
+}
+
+/// Writes `res` in the compact form into `out`; returns its length, or minus the length needed.
+pub fn write_compact(res: http.Response, mut out: [u8]) -> i32 {
+    let ct: [u8] = res.content_type
+    let hs: [u8] = res.headers
+    let body: [u8] = res.body.as_bytes()
+    let n: u64 = 8 + ct.len() + hs.len() + body.len()
     if n > out.len() { return -(n.to_i32()) }
-    let v: [u8] = tx.view_of()
-    for i in 0..n { out[i] = v[i] }
+    let s: u64 = res.status.to_u64()
+    out[0] = (s & 255).to_u8()
+    out[1] = (s >> 8).to_u8()
+    out[2] = (ct.len() & 255).to_u8()
+    out[3] = (ct.len() >> 8).to_u8()
+    let h: u64 = hs.len()
+    out[4] = (h & 255).to_u8()
+    out[5] = ((h >> 8) & 255).to_u8()
+    out[6] = ((h >> 16) & 255).to_u8()
+    out[7] = (h >> 24).to_u8()
+    let at: u64 = 8
+    std.slice.copy_from(mut out[at..at + ct.len()], ct)
+    at += ct.len()
+    std.slice.copy_from(mut out[at..at + h], hs)
+    at += h
+    std.slice.copy_from(mut out[at..n], body)
     n.to_i32()
 }

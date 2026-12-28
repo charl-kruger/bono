@@ -13,16 +13,20 @@ pub struct Ctx {
 
 /// The route parameter `name` (`/users/:id` gives `c.param("id")`), or empty if missing.
 pub fn Ctx.param(c: Ctx, name: str) -> str {
-    let pat: str = c.req.pattern.clone()
+    // `req.pattern` is `/users/{id}` from the native router or `/users/:id` from bono's own.
+    let pat: [u8] = c.req.pattern
     let slot: u64 = 0
     let i: u64 = 0
     while i < pat.len() {
-        let b: u8 = pat.byte(i)
-        if b == '{' || b == '*' {
+        let b: u8 = pat[i]
+        if b == '{' || b == '*' || b == ':' {
             let start: u64 = i + 1
             let end: u64 = start
-            while end < pat.len() && pat.byte(end) != '}' && pat.byte(end) != '/' { end += 1 }
-            if pat[start..end] == name { return c.req.param(slot) ?? "" }
+            while end < pat.len() && pat[end] != '}' && pat[end] != '/' { end += 1 }
+            let key: [u8] = pat[start..end]
+            let want: [u8] = name
+            let hit: bool = if b == '*' && end == start { name == "rest" } else { key == want }
+            if hit { return c.req.param(slot) ?? "" }
             slot += 1
             i = end
         }
@@ -107,13 +111,13 @@ priv fn Ctx.finish(c: Ctx, move r: http.Response) -> http.Response {
 }
 
 /// A plain-text answer.
-pub fn Ctx.text(c: Ctx, status: Status, body: str) -> http.Response {
-    c.finish(http.Response.text(status, body.clone()))
+pub fn Ctx.text(c: Ctx, status: Status, move body: str) -> http.Response {
+    c.finish(http.Response.text(status, move body))
 }
 
 /// A JSON answer from raw JSON text you already built.
-pub fn Ctx.json_raw(c: Ctx, status: Status, body: str) -> http.Response {
-    c.finish(http.Response.text(status, body.clone()).with_content_type("application/json"))
+pub fn Ctx.json_raw(c: Ctx, status: Status, move body: str) -> http.Response {
+    c.finish(http.Response.text(status, move body).with_content_type("application/json"))
 }
 
 /// A JSON answer from any `@derive(std.Json)` value.
@@ -122,8 +126,8 @@ pub fn Ctx.json<T: std.Json>(c: Ctx, status: Status, value: T) -> http.Response 
 }
 
 /// An HTML answer.
-pub fn Ctx.html(c: Ctx, status: Status, body: str) -> http.Response {
-    c.finish(http.Response.text(status, body.clone()).with_content_type("text/html; charset=utf-8"))
+pub fn Ctx.html(c: Ctx, status: Status, move body: str) -> http.Response {
+    c.finish(http.Response.text(status, move body).with_content_type("text/html; charset=utf-8"))
 }
 
 /// A structured error an agent can act on (RFC 9457 problem details, plus `hint`).

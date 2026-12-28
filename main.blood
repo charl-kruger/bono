@@ -4,7 +4,15 @@ namespace bono
 
 fn hi(mut c: Ctx) -> http.Response { c.text(200, "Hi") }
 
-fn echo_json(mut c: Ctx) -> http.Response { c.json_raw(200, c.body_text()) }
+/// Checks the body is one JSON value and echoes it, like Hono's `c.req.json().then(c.json)`.
+fn echo_json(mut c: Ctx) -> http.Response {
+    let body: str = c.body_text()
+    let b: [u8] = body
+    let at: u64 = 0
+    let ok: bool = try { std.json.skip_value(b, mut at)?; std.json.skip_ws(b, at) == b.len() } catch { std.json.Bad { .. } => false }
+    if !ok { return problem(400, "bad-json", "The body is not one JSON value.", "Send a JSON object.", "") }
+    c.json_raw(200, body)
+}
 
 fn by_id(mut c: Ctx) -> http.Response {
     c.header("x-powered-by", "benchmark")
@@ -38,6 +46,8 @@ pub fn demo_app() -> App {
     })
     app.use_after("stamp", "/users/*", stamp)
     app.use_waf(WafConfig {})
+    // No handler here reads a header of its own.
+    app.reads_headers([])
     app
 }
 
@@ -58,5 +68,6 @@ pub fn plain_app() -> App {
     app.get("/", hi, Doc { summary: "Says Hi." })
     app.post("/json", echo_json, Doc { summary: "Echoes a JSON body.", body_schema: "{\"type\":\"object\"}", safe: true })
     app.get("/id/:id", by_id, Doc { summary: "Returns the id and the name query." })
+    app.reads_headers([])
     app
 }

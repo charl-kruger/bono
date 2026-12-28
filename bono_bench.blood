@@ -1,0 +1,123 @@
+/// Benchmarks for bono's request path, without a network: `blood bench`.
+namespace bono
+
+priv fn bench_one(mut b: std.perf.Bencher, app: App, raw: str) -> u64 {
+    let acc: u64 = 0
+    let bytes: [u8] = raw
+    while b.step() {
+        let res: http.Response = app.answer_bytes(std.bytes.Bytes.from_vec(bytes.to_vec()))
+        acc += res.status.to_u64()
+    }
+    acc
+}
+
+pub fn bench_plain_root(mut b: std.perf.Bencher) -> u64 {
+    bench_one(mut b, plain_app(), "GET / HTTP/1.1\r\nhost: x\r\nuser-agent: bench\r\n\r\n")
+}
+
+pub fn bench_plain_id(mut b: std.perf.Bencher) -> u64 {
+    bench_one(mut b, plain_app(), "GET /id/1?name=bun HTTP/1.1\r\nhost: x\r\nuser-agent: bench\r\n\r\n")
+}
+
+pub fn bench_demo_users(mut b: std.perf.Bencher) -> u64 {
+    bench_one(mut b, demo_app(), "GET /users/7 HTTP/1.1\r\nhost: x\r\nuser-agent: Mozilla/5.0 (X11; Linux x86_64) bench\r\n\r\n")
+}
+
+pub fn bench_demo_bad_input(mut b: std.perf.Bencher) -> u64 {
+    bench_one(mut b, demo_app(), "GET /users/0 HTTP/1.1\r\nhost: x\r\nuser-agent: Mozilla/5.0 (X11; Linux x86_64) bench\r\n\r\n")
+}
+
+pub fn bench_demo_not_found(mut b: std.perf.Bencher) -> u64 {
+    bench_one(mut b, demo_app(), "GET /nope HTTP/1.1\r\nhost: x\r\nuser-agent: Mozilla/5.0 (X11; Linux x86_64) bench\r\n\r\n")
+}
+
+pub fn bench_demo_build(mut b: std.perf.Bencher) -> u64 {
+    let acc: u64 = 0
+    while b.step() { acc += demo_app().routes.len() }
+    acc
+}
+
+/// A loop for `blood profile bono.profile_users --sample`.
+pub fn profile_users() {
+    let raw: str = "GET /users/7 HTTP/1.1\r\nhost: x\r\nuser-agent: Mozilla/5.0 (X11; Linux x86_64) bench\r\n\r\n"
+    let bytes: [u8] = raw
+    let acc: u64 = 0
+    for _ in 0..2_000_000 {
+        let a2: App = demo_app()
+        let res: http.Response = a2.answer_bytes(std.bytes.Bytes.from_vec(bytes.to_vec()))
+        acc += res.status.to_u64()
+    }
+    let _ = acc.black_box()
+}
+
+priv fn users_req() -> http.Request {
+    let raw: str = "GET /users/7 HTTP/1.1\r\nhost: x\r\nuser-agent: Mozilla/5.0 (X11; Linux x86_64) bench\r\n\r\n"
+    let rb: [u8] = raw
+    let rx: std.bytes.Bytes = std.bytes.Bytes.from_vec(rb.to_vec())
+    let scan: u64 = 0
+    match http.next_request(rx.view_of(), mut scan, 1_048_576) {
+        .Whole { req: wire } => http.Request.from_wire(wire, move rx),
+        _ => blank_request(),
+    }
+}
+
+pub fn bench_stage_parse(mut b: std.perf.Bencher) -> u64 {
+    let acc: u64 = 0
+    while b.step() { acc += users_req().head.header_count.to_u64() }
+    acc
+}
+
+pub fn bench_stage_route(mut b: std.perf.Bencher) -> u64 {
+    let app: App = demo_app()
+    let req: http.Request = users_req()
+    let acc: u64 = 0
+    while b.step() { route_into(app, mut req); acc += req.route_id.to_u64() }
+    acc
+}
+
+pub fn bench_stage_waf(mut b: std.perf.Bencher) -> u64 {
+    let req: http.Request = users_req()
+    let acc: u64 = 0
+    while b.step() { let (s, _f) = waf_score(WafConfig {}, req); acc += s }
+    acc
+}
+
+pub fn bench_stage_validate(mut b: std.perf.Bencher) -> u64 {
+    let app: App = demo_app()
+    let req: http.Request = users_req()
+    route_into(app, mut req)
+    let c = Ctx { req: std.mem.replace(mut req, blank_request()) }
+    let acc: u64 = 0
+    while b.step() { if validate(c, app.routes[3].doc) is .None { acc += 1 } }
+    acc
+}
+
+pub fn bench_stage_handler(mut b: std.perf.Bencher) -> u64 {
+    let app: App = demo_app()
+    let req: http.Request = users_req()
+    route_into(app, mut req)
+    let c = Ctx { req: std.mem.replace(mut req, blank_request()) }
+    let acc: u64 = 0
+    let run = app.routes[3].run
+    while b.step() { acc += run(mut c).status.to_u64() }
+    acc
+}
+
+pub fn bench_stage_problem(mut b: std.perf.Bencher) -> u64 {
+    let acc: u64 = 0
+    while b.step() { acc += problem(404, "not-found", "No route matches this path.", "See /llms.txt or /openapi.json for the routes this app has.", "").body.len() }
+    acc
+}
+
+/// A loop for `blood profile bono.profile_bad --alloc`.
+pub fn profile_bad() {
+    let raw: str = "GET /users/0 HTTP/1.1\r\nhost: x\r\nuser-agent: Mozilla/5.0 (X11; Linux x86_64) bench\r\n\r\n"
+    let bytes: [u8] = raw
+    let app: App = demo_app()
+    let acc: u64 = 0
+    for _ in 0..1_000_000 {
+        let res: http.Response = app.answer_bytes(std.bytes.Bytes.from_vec(bytes.to_vec()))
+        acc += res.status.to_u64()
+    }
+    let _ = acc.black_box()
+}

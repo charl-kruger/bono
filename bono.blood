@@ -60,9 +60,6 @@ pub struct Route {
     pub method: http.Method
     /// The Hono-style pattern as written: `/users/:id`, `/static/*`.
     pub path: str
-    /// The same pattern in `pkg/http` syntax: `/users/{id}`, `/static/*rest`.
-    pub pattern: str
-    pub names: Vec<str>
     pub run: fn(mut Ctx) -> http.Response
     pub doc: Doc
 }
@@ -84,9 +81,42 @@ pub struct App {
     pub routes: Vec<Route> = []
     pub middleware: Vec<Middleware> = []
     pub waf: Option<WafConfig> = .None
+    /// The request headers the app reads, or `.None` for all of them. See `App.reads_headers`.
+    pub headers_read: Option<Vec<str>> = .None
 }
 
 pub fn App.new(title: str) -> App { App { title: title.clone() } }
+
+/// Declares the only request headers your handlers and middleware read, by lowercase name. A JS
+/// host such as Workers then copies just those (plus the ones bono itself needs) into wasm, which
+/// is most of the cost of a small request there. Leave it off and every header is passed. Headers
+/// declared as route inputs and the firewall's `user-agent` are added for you.
+pub fn App.reads_headers(mut app: App, names: Vec<str>) {
+    let out: Vec<str> = []
+    for n in names { out.push(std.text.ascii_lower_str(n)) }
+    app.headers_read = .Some(move out)
+}
+
+/// The headers a host must pass, one lowercase name per line, or `*` for all of them.
+pub fn App.header_plan(app: App) -> str {
+    let names: Vec<str> = match app.headers_read {
+        .None => return "*",
+        .Some(v) => v.clone(),
+    }
+    names.push("content-type")
+    if app.waf is .Some(_) { names.push("user-agent") }
+    for r in app.routes {
+        for input in r.doc.inputs {
+            if input.from == .Header { names.push(std.text.ascii_lower_str(input.name)) }
+        }
+    }
+    let out: str = ""
+    for n in names {
+        let line: str = "${n}\n"
+        if !out.contains(line) { out.push(line) }
+    }
+    out
+}
 
 /// Turns a Hono pattern into a `pkg/http` pattern, and collects the parameter names.
 pub fn to_pattern(path: str, mut names: Vec<str>) -> str {
@@ -111,10 +141,14 @@ pub fn to_pattern(path: str, mut names: Vec<str>) -> str {
     out
 }
 
-pub fn App.on(mut app: App, method: http.Method, path: str, run: fn(mut Ctx) -> http.Response, move doc: Doc) {
+/// The route's pattern in `pkg/http` and OpenAPI syntax: `/users/{id}`, `/static/*rest`.
+pub fn Route.pattern(r: Route) -> str {
     let names: Vec<str> = []
-    let pattern: str = to_pattern(path, mut names)
-    app.routes.push(Route { method, path: path.clone(), pattern, names, run, doc })
+    to_pattern(r.path, mut names)
+}
+
+pub fn App.on(mut app: App, method: http.Method, path: str, run: fn(mut Ctx) -> http.Response, move doc: Doc) {
+    app.routes.push(Route { method, path: path.clone(), run, doc })
 }
 
 pub fn App.get(mut app: App, path: str, run: fn(mut Ctx) -> http.Response, move doc: Doc = Doc {}) {
@@ -146,7 +180,7 @@ pub fn App.use_waf(mut app: App, move config: WafConfig) { app.waf = .Some(move 
 /// Whether a middleware mounted at `prefix` covers `path`.
 pub fn covers(prefix: str, path: [u8]) -> bool {
     if prefix.len() == 0 || prefix == "*" { return true }
-    let p: [u8] = std.bytes.of_str(prefix).view_of()
+    let p: [u8] = prefix
     let n: u64 = if prefix.ends_with("/*") { prefix.len() - 2 } else { prefix.len() }
     if path.len() < n { return false }
     for i in 0..n {

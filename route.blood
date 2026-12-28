@@ -1,0 +1,132 @@
+/// bono's own route matcher. It reads the app's route table as written, so it needs no compile
+/// step: the WebAssembly build matches each request with no setup at all.
+namespace bono
+
+/// Matches `path` against a Hono-style `pattern` (`/users/:id`, `/files/*`). Fills `spans` with
+/// the parameter positions in `path` and returns how many, or `.None` when it doesn't match.
+pub fn match_pattern(pattern: [u8], path: [u8], mut spans: [std.bytes.Span; 16]) -> Option<u64> {
+    let np: u64 = pattern.len()
+    let nq: u64 = path.len()
+    let i: u64 = 0
+    let j: u64 = 0
+    let count: u64 = 0
+    while i < np {
+        let b: u8 = pattern[i]
+        if b == ':' {
+            while i < np && pattern[i] != '/' { i += 1 }
+            let start: u64 = j
+            while j < nq && path[j] != '/' { j += 1 }
+            if j == start || count == 16 { return .None }
+            spans[count] = std.bytes.Span { off: start.to_u32(), len: (j - start).to_u32() }
+            count += 1
+        } else if b == '*' && i + 1 == np {
+            if count == 16 { return .None }
+            spans[count] = std.bytes.Span { off: j.to_u32(), len: (nq - j).to_u32() }
+            return .Some(count + 1)
+        } else if j == nq && b == '/' && i + 2 == np && pattern[i + 1] == '*' {
+            // `/files/*` also matches `/files`, as in Hono.
+            if count == 16 { return .None }
+            spans[count] = std.bytes.Span { off: j.to_u32(), len: 0 }
+            return .Some(count + 1)
+        } else {
+            if j == nq || path[j] != b { return .None }
+            i += 1
+            j += 1
+        }
+    }
+    if j == nq { .Some(count) } else { .None }
+}
+
+/// The index of the built-in agent route at `path`, if there is one.
+pub fn agent_index(path: [u8]) -> Option<u64> {
+    if path == b"/openapi.json" { return .Some(0) }
+    if path == b"/llms.txt" { return .Some(1) }
+    if path == b"/.well-known/bono.json" { return .Some(2) }
+    if path == b"/mcp" { return .Some(3) }
+    .None
+}
+
+/// The method each agent route takes.
+pub fn agent_method(idx: u64) -> http.Method {
+    if idx == 3 { .Post } else { .Get }
+}
+
+priv fn add_allow(mut allow: str, m: http.Method) {
+    let name: str = http.method_name(m)
+    if allow.contains(name) { return }
+    if allow.len() > 0 { allow.push(", ") }
+    allow.push(name)
+}
+
+/// Matches `req` against the app's routes, then the agent routes, and fills in its route id,
+/// parameters, pattern and status (200, 404, or 405 with `allow`), as the native server does.
+/// The first route that matches wins, in the order the app added them. HEAD falls back to GET.
+pub fn route_into(app: App, mut req: http.Request) {
+    let spans: [std.bytes.Span; 16] = [std.bytes.Span { off: 0, len: 0 }; 16]
+    let target_off: u64 = req.head.target.off.to_u64()
+    let method: http.Method = req.head.method
+    let status: u16 = 404
+    let id: u32 = http.NO_ROUTE
+    let count: u64 = 0
+    let allow: str = ""
+    {
+        let path: [u8] = http.path_bytes(req.rx.view_of(), req.head)
+        let n: u64 = app.routes.len()
+        let wrong: bool = false
+        let head_hit: u64 = n + 9
+        let head_count: u64 = 0
+        for i in 0..n {
+            let r: view Route = app.routes[i]
+            let p: [u8] = r.path
+            if match_pattern(p, path, mut spans) is .Some(c) {
+                if r.method == method {
+                    status = 200
+                    id = i.to_u32()
+                    count = c
+                    break
+                }
+                if method == .Head && r.method == .Get && head_hit == n + 9 {
+                    head_hit = i
+                    head_count = c
+                }
+                wrong = true
+                add_allow(mut allow, r.method)
+            }
+        }
+        if status != 200 && head_hit < n {
+            // Re-match to restore the spans of the GET route that HEAD falls back to.
+            let p: [u8] = app.routes[head_hit].path
+            let _ = match_pattern(p, path, mut spans)
+            status = 200
+            id = head_hit.to_u32()
+            count = head_count
+        } else if status != 200 {
+            if agent_index(path) is .Some(k) {
+                let m: http.Method = agent_method(k)
+                if m == method || (method == .Head && m == .Get) {
+                    status = 200
+                    id = (n + k).to_u32()
+                    count = 0
+                } else {
+                    wrong = true
+                    add_allow(mut allow, m)
+                }
+            }
+            if status != 200 && wrong { status = 405 }
+        }
+    }
+    req.route_id = id
+    req.match_status = status
+    req.param_count = count.to_u8()
+    req.allow = allow
+    std.text.clear(mut req.pattern)
+    if status == 200 && id.to_u64() < app.routes.len() { req.pattern.push(app.routes[id.to_u64()].path) }
+    for i in 0..16 {
+        let sp: std.bytes.Span = spans[i]
+        req.params[i] = if i < count {
+            std.bytes.Span { off: (target_off + sp.off.to_u64()).to_u32(), len: sp.len }
+        } else {
+            std.bytes.Span { off: 0, len: 0 }
+        }
+    }
+}

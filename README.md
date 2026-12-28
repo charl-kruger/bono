@@ -55,7 +55,7 @@ This is a signature filter, not a full WAF: no anomaly learning, no rate limits,
 
 | | Hono | bono |
 |---|---|---|
-| Router | RegExpRouter (all routes in one regex) | pkg/http's compressed radix trie, conflicts are compile errors |
+| Router | RegExpRouter (all routes in one regex) | native: pkg/http's compressed radix trie, conflicts are compile errors; wasm: a small matcher over the route table with no build step, tested to agree with the trie |
 | Middleware | koa-style async onion | `before` hooks (continue or answer) and `after` hooks in reverse order, matched by path prefix |
 | Handlers | closures | plain functions with no captures (a Blood rule for stored functions) |
 | Validation | `validator()` middleware, separate libraries | declared inputs on the route; the same declaration feeds OpenAPI and MCP |
@@ -64,26 +64,20 @@ This is a signature filter, not a full WAF: no anomaly learning, no rate limits,
 
 ## Measured results
 
-Same 4-core machine (Xeon 2.1 GHz), server on one pinned core, load generator on the other three, 64 keep-alive connections, 10 seconds after a 2 second warm-up. Hono 5.0.6 runs its own benchmark app (`bench/hono/app.ts`, copied from Hono's `benchmarks/http-server`) on Bun 1.4.5.
+Same 4-core machine, server on one pinned core, load generator on the other three. Hono 5.0.6 on Bun 1.4.5, `NODE_ENV=production`, RegExpRouter. "Hono full" is a Hono app with the same firewall, checks and error format as bono's demo app, written the usual Hono way (`bench/hono/full.ts`), so like is compared with like. Full tables, method and caveats are in `BENCHMARKS.md`.
 
-Requests per second:
+| Where | Compared with | bono is |
+|---|---|---|
+| Native server, Hono's own benchmark routes | Hono plain on Bun | 1.4x to 2.9x more requests per second |
+| Native server, same features | Hono full on Bun | 2.9x to 4.6x more requests per second, p99 about 3x lower |
+| WebAssembly in Bun.serve, same features | Hono full on Bun | level to 6% ahead |
+| WebAssembly as a Workers-style `fetch` handler, same features, Bun and Node | Hono full | level or up to 11% ahead in 8 of 10 cases, up to 1.4% behind in the other 2 |
+| WebAssembly, Hono's bare benchmark routes | Hono plain | 0.5x to 0.97x: slower |
+| Cold start, native | Hono on Bun | 2.5 ms against 13.9 ms |
+| Cold start, wasm in Bun | Hono on Bun | 16.2 ms against 13.9 ms: slower |
+| Size | Hono, 20 KB JS | 316 KB wasm, 115 KB gzip: much larger |
 
-| Endpoint | Hono on Bun | bono plain | bono with firewall, validation, MCP |
-|---|---|---|---|
-| `GET /` | 161,794 | 248,447 (1.5x) | 216,118 (1.3x) |
-| `GET /id/:id?name=` | 119,840 | 231,437 (1.9x) | 186,233 (1.6x) |
-| `POST /json` echo | 79,784 | 241,780 (3.0x) | 191,750 (2.4x) |
-
-p99 latency: Hono 0.90 to 1.57 ms, bono 0.47 to 0.54 ms (about 2x to 3x lower).
-
-| Other measure | Hono on Bun | bono native | bono wasm in a Bun fetch shim |
-|---|---|---|---|
-| Cold start to first 200 | 13.5 ms | 2.4 ms (5.6x faster) | 35 ms |
-| Memory after load (RSS) | 39 MB | 3 MB (13x less) | 47 MB |
-| Size | 20 KB minified, 8 KB gzip | 964 KB binary | 421 KB wasm, 153 KB gzip |
-| Throughput, `GET /` | 161,794 rps | 248,447 rps | 35,246 rps |
-
-The honest summary: bono native is 1.3x to 3x faster than Hono on Bun, with much faster cold starts and far less memory. It is not 10x faster. The wasm build is about 4.5x slower than Hono and about 20x larger, so for Cloudflare Workers today Hono is the better choice. Details and caveats are in `BENCHMARKS.md`.
+The honest summary: natively, bono is several times faster than Hono and much quicker to start. On Workers-style runtimes the wasm build is now as fast as Hono once routes do real work (firewall, validation, JSON), and 3x to 5x faster than it was on 27 Dec, but Hono stays faster on near-empty routes, smaller, and slightly quicker to start, because every request has to cross from JS into wasm and back. `BENCHMARKS.md` explains each remaining gap with the measurements.
 
 ## Layout
 
@@ -91,6 +85,7 @@ The honest summary: bono native is 1.3x to 3x faster than Hono on Bun, with much
 |---|---|
 | `bono.blood` | `App`, routes, inputs, middleware types and registration |
 | `ctx.blood` | `Ctx`: params, query, headers, body, response helpers |
+| `route.blood` | the build-free matcher the wasm build uses |
 | `dispatch.blood` | the request pipeline and the problem format |
 | `waf.blood` | the firewall |
 | `agent.blood` | OpenAPI, MCP, `llms.txt`, manifest, raw request handling |
@@ -98,23 +93,27 @@ The honest summary: bono native is 1.3x to 3x faster than Hono on Bun, with much
 | `wasm.blood` | the WebAssembly export |
 | `main.blood` | the demo app; `BONO_APP=plain` serves only the benchmark routes, `PORT` sets the port |
 | `bono_tests.blood` | tests |
-| `wasm/` | Workers-style shim and build script |
-| `bench/` | load generator, benchmark scripts, Hono comparison app |
+| `bono_bench.blood` | `blood bench` micro-benchmarks, whole requests and each stage |
+| `wasm/` | Workers-style shim (`shim.mjs`, `worker.mjs`), a Bun/Node/Deno loader (`local.mjs`), build script |
+| `bench/` | load generator, HTTP and fetch-handler benchmark scripts, Hono comparison apps (plain and same-features) |
 
 ## Running it
 
 ```sh
-blood test                    # 8 tests
-blood test --seeds 0:200      # the two property tests over 200 seeds
+blood test                    # 11 tests
+blood test --seeds 0:200      # the three property tests over 200 seeds
+blood bench                   # per-request and per-stage timings
 blood build --release -o bono-demo && ./bono-demo     # http://127.0.0.1:3000
-./wasm/build.sh && (cd wasm && bun serve.mjs)          # wasm on port 3003
+./wasm/build.sh && bun wasm/serve.mjs                    # wasm on port 3003
+bun bench/fetch.mjs wasm/local.mjs full                 # Workers-style handler cost
 ```
 
 ## Known limits
 
 - Handlers cannot capture variables or use effects (Blood's rule for stored functions), so per-request state goes through `Ctx.set`/`get`, and anything needing a clock or network belongs in a layer.
-- The wasm build compiles the router on every request because Blood has no globals; that and the JS shim cost most of the wasm gap.
-- Each handler's response is copied once to satisfy Blood's ownership checker.
+- On wasm, crossing from JS into wasm and back costs more than Hono's whole run on a near-empty route; see `BENCHMARKS.md`.
+- `app.reads_headers([...])` is a promise: a header your code reads but did not declare is not passed on wasm. Leave it off to pass every header.
+- Each handler's response is copied once, because Blood's checker can't see that a stored function's answer owns its data.
 - The server is single-threaded. pkg/http has a multi-core sharded server that bono does not use yet.
-- Not tested under workerd or `wrangler dev` (the npm registry was not reachable from the build machine), and not compared with Hono on Node for the same reason.
+- Not tested under workerd or `wrangler dev` (the npm registry was not reachable from the build machine); Node's V8 was used as the nearest stand-in.
 - `blood lint` reports a few warnings about catch arms that fall back to empty strings.
