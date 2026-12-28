@@ -2,7 +2,7 @@ Package {
     name: "bono"
     version: "0.1.0"
     entry: "bono.main"
-    ffi: Ffi { symbols: ["bono_handle", "bono_plain", "bono_handle_headers", "bono_plain_headers"] },
+    ffi: Ffi { symbols: ["bono_handle", "bono_plain", "bono_handle_headers", "bono_plain_headers", "bono_handle_fixed", "bono_plain_fixed"] },
     deps: [
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] },
     ]

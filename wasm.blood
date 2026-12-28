@@ -29,6 +29,22 @@ pub fn bono_handle_headers(mut out: [u8]) -> i32 { write_text(demo_app().header_
 @export("bono_plain_headers")
 pub fn bono_plain_headers(mut out: [u8]) -> i32 { write_text(plain_app().header_plan(), mut out) }
 
+/// Writes `demo_app`'s fixed answers (see `App.fixed_table`) into `out`; returns the length, or
+/// minus the length needed.
+@export("bono_handle_fixed")
+pub fn bono_handle_fixed(mut out: [u8]) -> i32 { write_text_bytes(demo_app().fixed_table().view_of(), mut out) }
+
+/// Writes `plain_app`'s fixed answers into `out`.
+@export("bono_plain_fixed")
+pub fn bono_plain_fixed(mut out: [u8]) -> i32 { write_text_bytes(plain_app().fixed_table().view_of(), mut out) }
+
+/// Copies `b` into `out`; returns its length, or minus the length needed.
+pub fn write_text_bytes(b: [u8], mut out: [u8]) -> i32 {
+    if b.len() > out.len() { return -(b.len().to_i32()) }
+    std.slice.copy_from(mut out[0..b.len()], b)
+    b.len().to_i32()
+}
+
 /// Copies `text` into `out`; returns its length, or minus the length needed.
 pub fn write_text(text: str, mut out: [u8]) -> i32 {
     let b: [u8] = text

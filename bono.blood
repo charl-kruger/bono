@@ -53,6 +53,9 @@ pub struct Doc {
     pub tool: str = ""
     /// Whether the route changes state. Agents should ask before calling an unsafe tool.
     pub safe: bool = true
+    /// Whether the route's answer is always the same. A JS host can then answer it without
+    /// calling into wasm, as long as nothing else (firewall, middleware, inputs) could change it.
+    pub fixed: bool = false
 }
 
 /// One registered route.

@@ -121,3 +121,39 @@ pub fn profile_bad() {
     }
     let _ = acc.black_box()
 }
+
+/// A loop for `blood profile bono.profile_plain --alloc`.
+pub fn profile_plain() {
+    let raw: str = "GET /id/1?name=bun HTTP/1.1\r\nhost: x\r\n\r\n"
+    let bytes: [u8] = raw
+    let acc: u64 = 0
+    for _ in 0..1_000_000 {
+        let app: App = plain_app()
+        let res: http.Response = app.answer_bytes(std.bytes.Bytes.from_vec(bytes.to_vec()))
+        acc += res.status.to_u64()
+    }
+    let _ = acc.black_box()
+}
+
+/// A mixed loop over the demo and plain apps, used as the training run for profile-guided builds.
+pub fn profile_mix() {
+    let plain: Vec<str> = ["GET / HTTP/1.1\r\nhost: x\r\n\r\n", "GET /id/1?name=bun HTTP/1.1\r\nhost: x\r\n\r\n",
+        "POST /json HTTP/1.1\r\nhost: x\r\ncontent-type: application/json\r\ncontent-length: 17\r\n\r\n{\"hello\":\"world\"}"]
+    let demo: Vec<str> = ["GET /users/7 HTTP/1.1\r\nhost: x\r\nuser-agent: Mozilla/5.0 (X11; Linux x86_64) bench\r\n\r\n",
+        "GET /users/0 HTTP/1.1\r\nhost: x\r\nuser-agent: Mozilla/5.0 (X11; Linux x86_64) bench\r\n\r\n",
+        "GET /id/1?name=%27%20or%20%271%27%3D%271 HTTP/1.1\r\nhost: x\r\nuser-agent: Mozilla/5.0 bench\r\n\r\n",
+        "GET /nope HTTP/1.1\r\nhost: x\r\nuser-agent: Mozilla/5.0 bench\r\n\r\n",
+        "POST /json HTTP/1.1\r\nhost: x\r\nuser-agent: Mozilla/5.0 bench\r\ncontent-type: application/json\r\ncontent-length: 7\r\n\r\n{\"a\":1}"]
+    let acc: u64 = 0
+    for _ in 0..200_000 {
+        for r in plain {
+            let b: [u8] = r
+            acc += plain_app().answer_bytes(std.bytes.Bytes.from_vec(b.to_vec())).status.to_u64()
+        }
+        for r in demo {
+            let b: [u8] = r
+            acc += demo_app().answer_bytes(std.bytes.Bytes.from_vec(b.to_vec())).status.to_u64()
+        }
+    }
+    let _ = acc.black_box()
+}

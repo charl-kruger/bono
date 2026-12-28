@@ -1,0 +1,62 @@
+/// Fixed answers: routes whose answer never changes can be answered by a JS host without
+/// crossing into wasm at all, which is most of the cost of a tiny request there.
+namespace bono
+
+/// The paths of the GET routes that always give the same answer, one per line. A route counts
+/// when it is marked `Doc { fixed: true }`, or is one of the agent routes, and nothing can change
+/// its answer per request: no path parameters, no inputs, no firewall, and no middleware covering
+/// it. The query string is not part of the route, so a host must only use a fixed answer for a
+/// request with no query, and only for GET.
+pub fn App.fixed_paths(app: App) -> Vec<str> {
+    let out: Vec<str> = []
+    if app.waf is .Some(_) { return out }
+    for r in app.routes {
+        if r.method == .Get && r.doc.fixed && r.doc.inputs.len() == 0 && !r.path.contains(":")
+            && !r.path.contains("*") && !app.covered(r.path) {
+            out.push(r.path.clone())
+        }
+    }
+    let agents: Vec<str> = ["/openapi.json", "/llms.txt", "/.well-known/bono.json"]
+    for p in agents {
+        if !app.covered(p) && !app.has_route(p) { out.push(p.clone()) }
+    }
+    out
+}
+
+/// Whether any middleware runs on `path`.
+pub fn App.covered(app: App, path: str) -> bool {
+    let b: [u8] = path
+    for m in app.middleware {
+        if covers(m.prefix, b) { return true }
+    }
+    false
+}
+
+/// Whether the app has its own route at exactly `path`.
+pub fn App.has_route(app: App, path: str) -> bool {
+    for r in app.routes {
+        if r.path == path { return true }
+    }
+    false
+}
+
+/// All fixed answers as one block: for each, `path length u16 LE | path | answer length u32 LE |
+/// answer`, where the answer is in the compact form `write_compact` writes.
+pub fn App.fixed_table(app: App) -> std.bytes.Bytes {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    for p in app.fixed_paths() {
+        let raw: str = "GET ${p} HTTP/1.1\r\nhost: localhost\r\n\r\n"
+        let rb: [u8] = raw
+        let res: http.Response = app.answer_bytes(std.bytes.Bytes.from_vec(rb.to_vec()))
+        if res.status != 200 { continue }
+        let n: u64 = 8 + res.content_type.len() + res.headers.len() + res.body.len()
+        let ans: std.bytes.Bytes = std.bytes.Bytes.zeroed(n)
+        let _ = write_compact(res, mut ans.slice_mut(0, n))
+        let pb: [u8] = p
+        out.push_u16_le(pb.len().to_u16())
+        out.push_bytes(pb)
+        out.push_u32_le(n.to_u32())
+        out.push_bytes(ans.view_of())
+    }
+    out
+}

@@ -57,6 +57,14 @@ pub fn query_value(raw: [u8], key: str) -> Option<str> {
             if same {
                 let val: str = ""
                 if eq < amp {
+                    // Most values need no decoding: take them as they are.
+                    let plain: bool = true
+                    for k in eq + 1..amp {
+                        if raw[k] == '%' || raw[k] == '+' { plain = false; break }
+                    }
+                    if plain {
+                        return try { .Some(http.text(raw, eq + 1, amp)?) } catch { std.Malformed { .. } => .None }
+                    }
                     let piece: str = (try { http.text(raw, eq + 1, amp)? } catch { std.Malformed { .. } => return .None })
                     let plus: str = piece.replace("+", " ")
                     let ok: bool = try { std.url.decode_component(plus, mut val)?; true } catch { std.Malformed { .. } => false }
@@ -84,6 +92,7 @@ pub fn Ctx.header(mut c: Ctx, name: str, value: str) {
         let b: u8 = value.byte(i)
         if b == '\r' || b == '\n' { return }
     }
+    if c.out_headers.len() == 0 { c.out_headers = std.text.with_capacity(name.len() + value.len() + 32) }
     c.out_headers.push(name)
     c.out_headers.push(": ")
     c.out_headers.push(value)
@@ -105,7 +114,9 @@ pub fn Ctx.body_text(c: Ctx) -> str {
 
 priv fn Ctx.finish(c: Ctx, move r: http.Response) -> http.Response {
     if c.out_headers.len() == 0 { return move r }
-    let h: str = r.headers.clone()
+    if r.headers.len() == 0 { return http.Response { headers: c.out_headers.clone(), ..r } }
+    let h: str = std.text.with_capacity(r.headers.len() + c.out_headers.len())
+    h.push(r.headers)
     h.push(c.out_headers)
     http.Response { headers: h, ..r }
 }

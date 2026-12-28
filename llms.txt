@@ -11,6 +11,7 @@
 - `Ctx`: `param(name)`, `query(key)`, `header_in(name)`, `body_text()`, `json_body<T>()`, `set/get`, `header(name, value)`, and responses `text`, `json`, `json_raw`, `html`, `problem(status, code, detail, hint)`.
 - Middleware: `app.use_before(name, prefix, fn(mut Ctx) -> Flow)` returns `.Next` or `.Stop(response)`; `app.use_after(name, prefix, fn(Ctx, mut http.Response))`.
 - Firewall: `app.use_waf(WafConfig { mode: .Block | .Monitor, block_score: 5 })`.
+- `Doc { fixed: true }` on a GET route with no inputs marks its answer as never changing. With the firewall off and no middleware covering it, the wasm host answers it from a copy made at start-up, without calling into wasm. The agent pages are fixed the same way.
 - `app.reads_headers(["authorization"])` declares the only request headers your own code reads, so the wasm host copies just those. Leave it off to pass every header.
 
 ## Serving

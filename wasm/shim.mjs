@@ -43,8 +43,13 @@ export function createFetch(instance, entry = 'bono_handle') {
       outPtr = e.blood_alloc(outCap, 16) >>> 0
       n = handle(inPtr, len, outPtr, outCap)
     }
-    const m = memory()
-    const o = outPtr
+    const [body, init] = parts(memory(), outPtr, n)
+    return init ? new Response(body, init) : new Response(body)
+  }
+
+  // Reads one compact answer at `o` of length `n` into a body and a Response init, or a null
+  // init when `new Response(body)` alone gives the same answer.
+  function parts(m, o, n) {
     const status = m[o] | (m[o + 1] << 8)
     const ctLen = m[o + 2] | (m[o + 3] << 8)
     const hLen = m[o + 4] | (m[o + 5] << 8) | (m[o + 6] << 16) | (m[o + 7] << 24)
@@ -57,13 +62,13 @@ export function createFetch(instance, entry = 'bono_handle') {
     }
     at += ctLen
     const end = o + n
-    if (status === 204 || status === 304) return new Response(null, { status, headers: headersOf(m, at, hLen) })
+    if (status === 204 || status === 304) return [null, { status, headers: headersOf(m, at, hLen) }]
     // Text bodies go to Response as strings, which runtimes build faster than byte arrays.
     const text = ctText.startsWith('text/') || ctText.includes('json')
     const body = text ? textOf(m, at + hLen, end) : m.slice(at + hLen, end)
     // Plain text with nothing else set is exactly what `new Response(string)` makes by itself.
-    if (status === 200 && hLen === 0 && text && ctText.startsWith('text/plain')) return new Response(body)
-    return new Response(body, { status, headers: headersOf(m, at, hLen) })
+    if (status === 200 && hLen === 0 && text && ctText.startsWith('text/plain')) return [body, null]
+    return [body, { status, headers: headersOf(m, at, hLen) }]
   }
 
   // Short ASCII bodies are built by hand, which beats TextDecoder's call cost for a few bytes.
@@ -140,10 +145,48 @@ export function createFetch(instance, entry = 'bono_handle') {
     return s + '\r\n'
   }
 
+  // Fixed answers (App.fixed_table): GETs with no query whose answer can never change are
+  // answered here from a copy made once, without calling into wasm.
+  const fixed = new Map()
+  const table = e[entry + '_fixed']
+  if (table) {
+    let n = table(outPtr, outCap)
+    if (n > 0) {
+      const m = memory().slice(outPtr, outPtr + n)
+      let at = 0
+      while (at < n) {
+        const pl = m[at] | (m[at + 1] << 8)
+        const path = dec.decode(m.subarray(at + 2, at + 2 + pl))
+        at += 2 + pl
+        const al = m[at] | (m[at + 1] << 8) | (m[at + 2] << 16) | (m[at + 3] << 24)
+        at += 4
+        const [body, init] = parts(m, at, al)
+        at += al
+        // Byte bodies are copied per answer, since a Response may take over its buffer.
+        fixed.set(path, typeof body === 'string' || body === null ? [body, init, false] : [body, init, true])
+      }
+    }
+  }
+
   return function fetch(request) {
     const m = request.method
+    if (m === 'GET' && fixed.size) {
+      const url = request.url
+      const p = url.indexOf('/', url.indexOf('//') + 2)
+      if (p >= 0 && url.indexOf('?', p) < 0) {
+        const hit = fixed.get(url.slice(p))
+        if (hit) {
+          const body = hit[2] ? hit[0].slice() : hit[0]
+          return hit[1] ? new Response(body, hit[1]) : new Response(body)
+        }
+      }
+    }
     if (m === 'GET' || m === 'HEAD' || request.body === null) {
       return answer(write(headOf(request, 0), null))
+    }
+    // `bytes()` (Bun, newer Workers and Node) skips the ArrayBuffer wrapper.
+    if (typeof request.bytes === 'function') {
+      return request.bytes().then((body) => answer(write(headOf(request, body.length), body)))
     }
     return request.arrayBuffer().then((buf) => {
       const body = new Uint8Array(buf)

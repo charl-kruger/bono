@@ -32,7 +32,7 @@ fn stamp(_c: Ctx, mut res: http.Response) {
 pub fn demo_app() -> App {
     let app = App.new("bono demo")
     app.about = "Hono's benchmark routes and a small user API, served by bono on Blood."
-    app.get("/", hi, Doc { summary: "Says Hi.", example: "\"Hi\"" })
+    app.get("/", hi, Doc { summary: "Says Hi.", example: "\"Hi\"", fixed: true })
     app.post("/json", echo_json, Doc { summary: "Echoes a JSON body.", body_schema: "{\"type\":\"object\"}", safe: true })
     app.get("/id/:id", by_id, Doc {
         summary: "Returns the id and the name query.",
@@ -65,7 +65,7 @@ pub fn main() fails { std.sys.IoError, http.RouteConflict } {
 /// Hono's three benchmark routes and nothing else: no firewall, no middleware.
 pub fn plain_app() -> App {
     let app = App.new("bono plain")
-    app.get("/", hi, Doc { summary: "Says Hi." })
+    app.get("/", hi, Doc { summary: "Says Hi.", fixed: true })
     app.post("/json", echo_json, Doc { summary: "Echoes a JSON body.", body_schema: "{\"type\":\"object\"}", safe: true })
     app.get("/id/:id", by_id, Doc { summary: "Returns the id and the name query." })
     app.reads_headers([])

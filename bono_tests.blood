@@ -176,3 +176,13 @@ test "SQL injection survives no amount of percent-encoding" (seed: u64) {
     }
     assert ask(.Get, "/id/1?name=${enc}", "", "").status == 403
 }
+
+test "fixed answers cover only routes that can't change, and only with the firewall off" {
+    let paths: Vec<str> = plain_app().fixed_paths()
+    assert paths.contains("/")
+    assert paths.contains("/llms.txt")
+    assert !paths.contains("/id/:id")
+    assert demo_app().fixed_paths().len() == 0
+    assert plain_app().fixed_table().len() > 0
+    assert demo_app().fixed_table().len() == 0
+}

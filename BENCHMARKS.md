@@ -33,9 +33,12 @@ p99 latency: Hono full 1.6 to 2.2 ms, bono full 0.57 to 0.63 ms. No errors in an
 
 | Endpoint | Hono plain | bono wasm plain | |
 |---|---|---|---|
-| `GET /` | 165,758 | 112,268 | 0.68x |
-| `GET /id/1?name=bun` | 124,031 | 78,176 | 0.63x |
-| `POST /json` | 77,612 | 53,991 | 0.70x |
+| `GET /` (a fixed answer, served from JS) | 185,097 | 180,993 | 0.98x |
+| `GET /id/1?name=bun` | 128,008 | 92,485 | 0.72x |
+| `POST /json` | 78,995 | 58,895 | 0.75x |
+| `GET /llms.txt` (fixed; Hono plain has no such route) | | 172,752 | |
+
+The plain rows are medians of three runs from the second round of 28 Dec. Before the fixed-answer table, `GET /` did 112,268 rps (0.68x).
 
 | Endpoint, same features | Hono full | bono wasm full | |
 |---|---|---|---|
@@ -51,14 +54,16 @@ On 27 Dec the wasm build did 35,246 rps on `GET /`. It is now 3.2x faster.
 
 | Case | Bun: Hono | Bun: bono wasm | Node: Hono | Node: bono wasm |
 |---|---|---|---|---|
-| plain `GET /` | 1.33 | 2.60 | 8.51 | 10.02 |
-| plain `GET /id` | 2.71 | 3.58 | 10.56 | 11.65 |
-| plain `POST /json` | 3.17 | 4.24 | 17.36 | 17.96 |
-| full `GET /users/7` | 4.85 | 4.66 | 13.41 | 13.41 |
-| full `GET /users/0` | 5.08 | 5.11 | 13.85 | 14.04 |
-| full SQL injection | 4.98 | 4.92 | 15.26 | 13.85 |
-| full `GET /nope` | 3.97 | 3.59 | 12.51 | 12.50 |
-| full `POST /json` | 6.41 | 5.92 | 22.00 | 20.98 |
+| plain `GET /` | 1.28 | 1.15 | 7.96 | 7.02 |
+| plain `GET /id` | 2.31 | 3.00 | 9.19 | 9.82 |
+| plain `POST /json` | 2.96 | 4.16 | 14.60 | 14.99 |
+| full `GET /users/7` | 3.99 | 4.12 | 12.76 | 11.56 |
+| full `GET /users/0` | 4.83 | 4.79 | 12.35 | 11.88 |
+| full SQL injection | 4.85 | 4.89 | 13.20 | 12.15 |
+| full `GET /nope` | 3.67 | 3.62 | 10.91 | 10.62 |
+| full `POST /json` | 6.00 | 5.36 | 20.55 | 17.88 |
+
+Medians of six runs over two sessions. The machine was busier during the second session: there single rows moved by up to 40% for both frameworks, so read rows within about 10% of each other as level.
 
 These include making the `Request` and reading the `Response`, which alone cost about 1.1 us on Bun and 8 to 11 us on Node. On 27 Dec bono's wasm build took 14 to 17 us per request on Bun.
 
@@ -67,7 +72,7 @@ These include making the `Request` and reading the `Response`, which alone cost 
 | | Hono on Bun | bono native | bono wasm in Bun |
 |---|---|---|---|
 | Process start to first 200 on `GET /`, best of 5 | 13.9 ms | 2.5 ms | 16.2 ms (was 35.0) |
-| Artifact | 19,859 B JS, 8,164 B gzip | 966,904 B static binary | 316,122 B wasm, 114,769 B gzip (was 420,588 and 152,570) |
+| Artifact | 19,859 B JS, 8,164 B gzip | 966,904 B static binary | 331,790 B wasm, 118,953 B gzip (was 420,588 and 152,570 on 27 Dec; the fixed-answer table and its exports added 15 KB) |
 | RSS after load (27 Dec run) | 39 MB | 3 MB | 47 MB |
 
 `OPT=z ./wasm/build.sh` gives 210,568 B (85,270 B gzip) but runs 20 to 35% slower, so the default stays at `-O3` with full LTO.
@@ -92,12 +97,15 @@ These include making the `Request` and reading the `Response`, which alone cost 
 2. The firewall now keeps its rules in constant tables, skips normalising text that has nothing to decode, and uses a 256-bit byte set so most rules are ruled out without a search.
 3. The JS shim writes HTTP bytes straight into wasm memory into reused buffers, gets back a compact binary answer instead of HTTP text, caches the last content type and header lines, decodes short bodies by hand and makes a bare `new Response(text)` when nothing else is set.
 4. Apps declare the request headers their own code reads (`app.reads_headers([...])`). The shim asks for just those by name. Walking every header of a request that Bun.serve hands over costs a lot: done in front of Hono it drops Hono from 163k to 93k rps.
-5. Fewer allocations per request: response bodies are moved instead of copied, problem bodies are built in one buffer, and the firewall lowercases nothing unless a byte set says a match is possible.
+5. Fixed answers skip wasm. A GET route marked `Doc { fixed: true }` with no inputs, no covering middleware and the firewall off, plus the agent pages (`/openapi.json`, `/llms.txt`, `/.well-known/bono.json`), is answered once at start-up through `<entry>_fixed`, and the shim serves those GETs from a JS map. That takes `GET /` from 0.68x to level with Hono. Apps with the firewall on get no fixed answers, because every request has to be scored.
+6. Query values with no `%` or `+` are taken as they are instead of being decoded, and request bodies are read with `Request.bytes()` where the runtime has it.
+7. Fewer allocations per request: response bodies are moved instead of copied, problem bodies are built in one buffer, and the firewall lowercases nothing unless a byte set says a match is possible.
 
 ## What is still slower, and why
 
-- **Bare routes on wasm, 0.63x to 0.70x Hono in Bun.serve, 0.5x to 0.76x in the handler test.** Hono's work for `GET /` is close to nothing on a JIT. bono still has to write the request into wasm memory, cross into wasm and back, and read the answer out. The wasm call alone takes 0.4 us for `GET /` against about 0.2 us for all of Hono. This gap closes as soon as a route does real work, which is why the same-features rows are level or ahead. Closing it on bare routes would need the host to give wasm the request without copying it, which no JS runtime offers.
-- **Size: 316 KB wasm against 20 KB of JS.** Most of it is Blood's standard library and the agent routes (OpenAPI and MCP builders). It is well under Workers' script size limits, but it will not get near Hono's size.
+- **Bare dynamic routes on wasm: 0.72x to 0.75x Hono in Bun.serve, 0.70x to 0.98x in the handler test.** This is `GET /id` and `POST /json` in Hono's own benchmark, where Hono's work is close to nothing on a JIT. bono has to write the request into wasm memory, cross into wasm and back, and read the answer out. The wasm work itself is 0.38 to 0.55 us; the rest is the JS glue, which a stubbed-out test showed already costs as much as all of Hono. Fixed routes no longer pay this (see point 5). For dynamic bare routes it can't be beaten from inside bono: it would need the runtime to hand wasm the request without copying it, which no JS runtime offers. The gap closes as soon as a route does real work, which is why the same-features rows are level or ahead.
+- **Tools that were tried or ruled out.** Profile-guided builds (`blood build --pgo`) need clang's profile runtime, which is not installed here. `wasm-opt` (Binaryen) and Wizer-style start-up snapshots could not be installed either (no package source reachable). These are worth trying on a machine that has them; I expect a few percent from `wasm-opt -O3` and a faster cold start from a snapshot, but I have not measured either. A shared response-init cache in the shim made no measurable difference and was left out.
+- **Size: 332 KB wasm against 20 KB of JS.** Most of it is Blood's standard library and the agent routes (OpenAPI and MCP builders). It is well under Workers' script size limits, but it will not get near Hono's size.
 - **Cold start in Bun: 16.2 ms against 13.9 ms.** Compiling the module takes the difference. Workers compiles wasm at deploy time, which this machine can't test.
 - **Not measured under workerd or wrangler**, and Hono on Node was run through `fetch(Request)` only, because `@hono/node-server` and `wrangler` could not be installed. Node's V8 is the same engine workerd uses, so the Node column is the best guide here to Workers.
 
